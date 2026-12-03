@@ -315,9 +315,10 @@ refused while a tree pin is set.
 the agent is refused until you pin the new value: run `/kcp agent digest` and copy it. The tree digest also depends
 on how the packages are laid out on disk, so it cannot be copied from another machine.
 
-**The environment.** A `.js` agent, and any agent you have pinned, is started with `NODE_OPTIONS` and `NODE_PATH`
-removed from its environment (`/usr/bin/env -u NODE_OPTIONS -u NODE_PATH <absolute node> cli.js`), because either one
-makes Node load code that no pin covers. pi-kcp says so once per session when `NODE_OPTIONS` is set. An unpinned agent
+**The environment.** A `.js` agent, and any agent you have pinned, is started with `NODE_OPTIONS`, `NODE_PATH` and
+`NODE_COMPILE_CACHE` removed from its environment (`/usr/bin/env -u NODE_OPTIONS -u NODE_PATH -u NODE_COMPILE_CACHE
+<absolute node> cli.js`), because each of them makes Node load code that no pin covers: preload modules, extra module
+paths, and (Node 22 and later) compiled code taken from a cache directory instead of from the file whose hash was checked. pi-kcp says so once per session when `NODE_OPTIONS` is set. An unpinned agent
 that is not a `.js` file is started as before.
 
 **What the pins do not cover.**

@@ -37,6 +37,11 @@
   `synthesize` and `ground` at `agent_end`. A prompt in which one of them breaks or never reports is still announced,
   once, with the same reason; a run whose `agent_end` never comes is reported when the prompt ends or the next prompt
   begins. `/kcp evidence` during a prompt shows the first round as `PENDING` for the stages not recorded yet.
+- `NODE_COMPILE_CACHE` no longer reaches the agent, pinned or not. On Node 22 and later that variable lets Node run
+  compiled code from a cache directory instead of from the file whose hash was checked, so a cache directory someone else
+  could write was a way to run other code under a matching pin (found by an independent review; released 0.16.0 starts the
+  agent with only `NODE_OPTIONS` and `NODE_PATH` removed). If you point `NODE_COMPILE_CACHE` at a shared directory for the
+  agent's start-up speed, that no longer applies to it.
 - A run started by a custom message (Pi 1.2.0 and later) in `full` mode kept its planner verdicts only until `agent_start`,
   which then cleared them: a skill the planner had refused was admitted as "no planner trace". Its verdicts now stay.
 - The Pi floor is declared in `package.json` as an optional peer range (`>=0.87.0`); a consumer install does not install

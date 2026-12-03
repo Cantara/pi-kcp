@@ -1,8 +1,8 @@
 import { expect } from "bun:test";
 import { basename, isAbsolute } from "node:path";
 
-/** The arguments that start an agent with NODE_OPTIONS and NODE_PATH removed from its environment. */
-export const SCRUB = ["-u", "NODE_OPTIONS", "-u", "NODE_PATH"];
+/** The arguments that start an agent with NODE_OPTIONS, NODE_PATH and NODE_COMPILE_CACHE removed from its environment. */
+export const SCRUB = ["-u", "NODE_OPTIONS", "-u", "NODE_PATH", "-u", "NODE_COMPILE_CACHE"];
 
 interface Invocation {
   command: string;
@@ -10,7 +10,7 @@ interface Invocation {
 }
 
 /**
- * Checks that `invocation` is `<absolute env> -u NODE_OPTIONS -u NODE_PATH <program> <args...>` and returns
+ * Checks that `invocation` is `<absolute env> -u NODE_OPTIONS -u NODE_PATH -u NODE_COMPILE_CACHE <program> <args...>` and returns
  * `[program, ...args]`.
  */
 export function scrubbed(invocation: Invocation | undefined): string[] {
@@ -22,7 +22,7 @@ export function scrubbed(invocation: Invocation | undefined): string[] {
 }
 
 /**
- * Checks that `invocation` runs a `.js` agent as `<absolute env> -u NODE_OPTIONS -u NODE_PATH <absolute node> <file>`
+ * Checks that `invocation` runs a `.js` agent as `<absolute env> -u NODE_OPTIONS -u NODE_PATH -u NODE_COMPILE_CACHE <absolute node> <file>`
  * and returns `{ node, args }`, where `args` is what follows the node path.
  */
 export function underNode(invocation: Invocation | undefined): { node: string; args: string[] } {

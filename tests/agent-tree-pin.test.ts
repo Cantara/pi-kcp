@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -15,7 +15,7 @@ import { FIXTURE_TREE_DIGEST, writeAgentFixture } from "./helpers/agent-tree-fix
 // repository.
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const noExec = { exec: async () => ({ code: 1, stdout: "", stderr: "" }) } as unknown as ExtensionAPI;
-const KEYS = ["HOME", "KCP_AGENT_CLI", "KCP_AGENT_SHA256", "KCP_AGENT_TREE_SHA256", "KCP_TRUST_LOCAL_AGENT", "NODE_OPTIONS", "NODE_PATH"] as const;
+const KEYS = ["HOME", "KCP_AGENT_CLI", "KCP_AGENT_SHA256", "KCP_AGENT_TREE_SHA256", "KCP_TRUST_LOCAL_AGENT", "NODE_OPTIONS", "NODE_PATH", "NODE_COMPILE_CACHE"] as const;
 const CLI_SHA = sha("// cli\n");
 const OTHER = sha("something else");
 
@@ -307,6 +307,30 @@ describe("agent tree pin", () => {
         expect(direct.stdout).toContain("agent ran --require=");
         expect(existsSync(marker)).toBe(true);
         rmSync(marker);
+      }
+    });
+
+    it("a `.js` agent does not use a compile cache named by NODE_COMPILE_CACHE, pinned or not", async () => {
+      // Node (22 and later) can take compiled code from a cache directory instead of from the file whose hash was checked,
+      // so a writable cache directory is a way to run other code under a matching pin. The variable must not reach the agent.
+      const source = 'console.log("agent ran", process.env.NODE_COMPILE_CACHE ?? "unset");\n';
+      writeFileSync(agent, source);
+      const cache = join(base, "compile-cache");
+      process.env.NODE_COMPILE_CACHE = cache;
+      const files = (): number => (existsSync(cache) ? readdirSync(cache, { recursive: true }).length : 0);
+
+      for (const pin of [undefined, sha(source)]) {
+        if (pin) process.env.KCP_AGENT_SHA256 = pin;
+        const inv = await find();
+        const { node } = underNode(inv);
+        const ran = await realPi.exec(inv!.command, inv!.args, {});
+        expect(ran.stdout.trim()).toBe("agent ran unset");
+        expect(files()).toBe(0);
+        // Control: the same node, started without the wrapper, does write to the cache directory. (Node 20 does not honour
+        // the variable, so there is nothing to compare there and the assertion above is trivially true.)
+        await realPi.exec(node, [agent], {});
+        if (Number(process.versions.node.split(".")[0]) >= 22) expect(files()).toBeGreaterThan(0);
+        rmSync(cache, { recursive: true, force: true });
       }
     });
 
