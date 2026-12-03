@@ -36,7 +36,7 @@ class FakePi {
     this.sent.push(message);
   }
   async exec(): Promise<ExecResult> {
-    return { stdout: "{}", stderr: "", code: 0, killed: false };
+    return { stdout: "{}", stderr: "", code: 0, killed: false, truncated: false };
   }
   private ctx(cwd: string): any {
     const id = this.sessionId;

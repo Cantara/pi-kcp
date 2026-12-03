@@ -12,8 +12,10 @@ This guide is task-oriented. Copy-paste the commands and YAML and adjust paths.
 
 ## Prerequisites
 
-- **Pi** (`@earendil-works/pi-coding-agent`, `>= 0.80.6`) and **Node `>= 20`** (Bun
-  for local dev).
+- **Pi** (`@earendil-works/pi-coding-agent`, `>= 0.87.0`) and **Node `>= 20`** (Bun
+  for local dev). From 0.87.0 Pi defers a run requested from an `agent_settled`
+  handler until that settle has finished, and from 1.2.0 `before_agent_start` marks
+  every run start; skill scoping relies on the first and uses the second when present.
 - The KCP tools this extension talks to, as needed:
   - **kcp-agent** CLI (`0.22.1`) — for `/kcp plan`, `/kcp validate`, `/kcp init`.
   - **kcp-memory** HTTP daemon (`0.34.0`) — for episodic recall.
@@ -49,6 +51,7 @@ pi -e ./src/index.ts
 /kcp plan <intent>        Add a deterministic knowledge plan to the next turn
 /kcp validate             Validate the project's knowledge.yaml
 /kcp init                 Create knowledge.yaml (won't overwrite an existing file)
+/kcp agent digest         Print the kcp-agent's file and tree digests, for pinning it
 /kcp govern <full|tool|off|status>  Set how much of the governed cycle runs
 /kcp evidence [n]         Show the stage record for the last n governed turns
 ```
@@ -226,6 +229,11 @@ automatic behavior and is reported by `/kcp health`.
   | `"tool"` | the governance boundary: conformance at `tool_call`, integrity at `tool_result` | no subprocess, no kcp-agent dependency |
   | `"off"` | no cycle, no records | — |
 
+  In `"full"` mode a turn is governed only when the planner returned a trace: with no
+  kcp-agent found, or one without `plan --trace`, the plan stage is recorded `skipped` and
+  the turn is reported ungoverned with that cause, so install or point to kcp-agent, or
+  choose `"tool"`.
+
   `"off"` is not "no enforcement": conformance at `tool_call` predates the cycle and
   still runs in every mode. `"off"` means pi-kcp keeps no turn record and makes no
   liveness claim.
@@ -253,14 +261,97 @@ These are the baseline, and a repository's `.pi/kcp.json` is applied on top of t
 - A `.pi/kcp.json` that is invalid, unreadable, not a regular file or larger than 64 KiB is reported and leaves
   your baseline in force; it does not turn governance off.
 
-### Pinning the kcp-agent file
+### Pinning the kcp-agent
 
-`"agentSha256"` in `~/.pi/kcp.json`, or `KCP_AGENT_SHA256`, is the sha-256 of the kcp-agent file you intend to run
-(`sha256sum /path/to/kcp-agent/dist/cli.js`). When it is set, each candidate agent is hashed where it is used, on
-every lookup, and used only while the hash matches; otherwise it is skipped with a notice naming its path and the
-hash it has, and the next candidate is tried. A malformed pin refuses every agent. The pin covers the file that is
-run (for a `.js` agent, the entry file), not the modules it loads, and it is read only from your file or your
-environment.
+Two pins, both optional, both read only from your own `~/.pi/kcp.json` or your environment. A pin in a repository's
+`.pi/kcp.json` is ignored.
+
+| Pin | Environment | Covers |
+|---|---|---|
+| `"agentSha256"` | `KCP_AGENT_SHA256` | The one file that is run: for a `.js` agent, the entry file (`dist/cli.js`). |
+| `"agentTreeSha256"` | `KCP_AGENT_TREE_SHA256` | The agent's package directory and the packages it depends on: every file and symlink in them. |
+
+The environment variable wins over the file. Each value is 64 hexadecimal digits; case and surrounding whitespace are
+ignored.
+
+```json
+{
+  "agentCli": "/home/me/.npm-global/lib/node_modules/kcp-harness/node_modules/kcp-agent/dist/cli.js",
+  "agentSha256": "2be694cf3335067d52fc72214d79d7b7d95ba31dafe49ecb28e22a52de4e4aa1",
+  "agentTreeSha256": "7b45dd2de9fa7af472950fba424d526734e3f086ea405db0648c978065d6eb31"
+}
+```
+
+**Getting the values.** `/kcp agent digest` prints both for the agent that would be chosen with the pins ignored:
+
+```text
+kcp-agent 0.22.1 at /home/me/.npm-global/lib/node_modules/kcp-harness/node_modules/kcp-agent/dist/cli.js
+agentSha256:     2be694cf3335067d52fc72214d79d7b7d95ba31dafe49ecb28e22a52de4e4aa1   (matches your pin)
+agentTreeSha256: 7b45dd2de9fa7af472950fba424d526734e3f086ea405db0648c978065d6eb31   (differs from your pin)
+  2132 files, 1 symlink, 8979443 bytes in 8 packages; hashed from /home/me/.npm-global/lib/node_modules/kcp-harness/node_modules/kcp-agent: . ../js-yaml ../argparse ../json-schema-to-ts ../zod ../@babel/runtime ../ts-algebra
+These values describe what is on disk now. Pin them in ~/.pi/kcp.json only if you trust this install.
+```
+
+pi-kcp never writes a pin itself. Copy a value only for an install you trust: the command reports what is on disk, it
+does not judge it.
+
+**How the pins are checked.** When a pin is set, each candidate agent is hashed where it is used, on every lookup,
+in full and with no cache, and is used only while it matches. If both pins are set, both must match. A candidate
+that does not match is skipped with a notice naming its path and the digest it has, and the next candidate is tried.
+A pin that is not 64 hexadecimal digits refuses every agent until it is fixed. The tree pin applies to a `.js`,
+`.mjs` or `.cjs` agent (or a link to one) with a `package.json` in a directory above it; any other candidate is
+refused while a tree pin is set.
+
+**After an upgrade.** Installing or upgrading kcp-agent, or any package it depends on, changes the tree digest, and
+the agent is refused until you pin the new value: run `/kcp agent digest` and copy it. The tree digest also depends
+on how the packages are laid out on disk, so it cannot be copied from another machine.
+
+**The environment.** A `.js` agent, and any agent you have pinned, is started with `NODE_OPTIONS` and `NODE_PATH`
+removed from its environment (`/usr/bin/env -u NODE_OPTIONS -u NODE_PATH <absolute node> cli.js`), because either one
+makes Node load code that no pin covers. pi-kcp says so once per session when `NODE_OPTIONS` is set. An unpinned agent
+that is not a `.js` file is started as before.
+
+**What the pins do not cover.**
+
+- The `node` binary that runs the agent. It is chosen by absolute path outside the project, but it is not hashed.
+- The time between hashing and running. The agent is hashed, then started by path, and Node reads each module later
+  still. Someone who can write those files with your permissions and times a change into that gap is not caught.
+- Files outside the hashed packages, and what the agent reads while it runs (your `knowledge.yaml`, for example).
+- A pinned agent that is not run by `node` (a native executable) loads whatever it loads; only its one file is hashed.
+
+**The tree digest, `kcp-agent-tree-v1`.**
+
+1. Take the real path of the agent's entry file. The package directory is the nearest directory at or above it that
+   contains `package.json`.
+2. Package set: start with that directory. For each package in the set, take every name under `dependencies`,
+   `optionalDependencies` and `peerDependencies` in its `package.json`, and look for `node_modules/<name>` (with a
+   `package.json`) in the package's own directory, then in each parent directory up to the filesystem root, skipping
+   directories that are themselves named `node_modules`. The first hit joins the set, by its real path. A name found
+   nowhere is skipped. Repeat until nothing new is added.
+3. Roots: the package set, minus any package that lies inside another one.
+4. Walk each root without following symlinks. A regular file gives the lower-case hex sha-256 of its bytes; a symlink
+   gives `symlink:` and its target exactly as stored. Anything else (a FIFO, a device) is an error.
+5. Each entry is one line: its path relative to the package directory, with `/` separators (`dist/cli.js`,
+   `../js-yaml/package.json`), a TAB, the value, a line feed. A control character in a path or in a symlink target is
+   an error, as is a file name that is not valid UTF-8.
+6. Sort the lines by bytes. The digest is the sha-256 of the line `kcp-agent-tree-v1` followed by the sorted lines.
+   File modes, owners and timestamps are not included.
+
+More than 20,000 entries or 256 MB is an error. The same thing in shell, using the directory and the roots that
+`/kcp agent digest` prints after "hashed from". It needs `bash` (not `sh`) and GNU `sha256sum`, and takes a few
+seconds:
+
+```bash
+cd /path/to/node_modules/kcp-agent
+set -- . ../js-yaml ../argparse ../json-schema-to-ts ../zod ../@babel/runtime ../ts-algebra
+{ printf 'kcp-agent-tree-v1\n'
+  find "$@" \( -type f -o -type l \) -print0 |
+  while IFS= read -r -d '' p; do l=${p#./}
+    if [ -L "$p" ]; then printf '%s\tsymlink:%s\n' "$l" "$(readlink "$p")"
+    else printf '%s\t%s\n' "$l" "$(sha256sum < "$p" | cut -d' ' -f1)"; fi
+  done | LC_ALL=C sort
+} | sha256sum | cut -d' ' -f1
+```
 
 ### Changing mode mid-session
 

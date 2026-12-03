@@ -5,6 +5,7 @@ import { isAbsolute, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { findAgentInvocation, parseConfig, resetTrustNotices } from "../src/index.js";
+import { underNode } from "./helpers/agent-invocation.js";
 
 // Real `which` via real PATH lookup (as Pi's exec does), PATH prepended with the repo's
 // node_modules/.bin (what npm run / bunx scripts do, the very case #90/#91 name).
@@ -145,10 +146,11 @@ describe("agent lookup: commands run before the trust decision", () => {
     writeFileSync(agent, "// agent\n");
     process.env.KCP_AGENT_CLI = agent;
     const inv = await findAgentInvocation(realPi, repo, parseConfig({}).config, { notify: () => {} });
-    expect(inv?.args).toEqual([agent]);
-    expect(isAbsolute(inv?.command ?? "")).toBe(true);
-    expect(inv?.command.startsWith(repo)).toBe(false);
-    await realPi.exec(inv!.command, ["-e", "0"]); // running the chosen command does not touch the project's file
+    const { node, args } = underNode(inv);
+    expect(args).toEqual([agent]);
+    expect(node.startsWith(repo)).toBe(false);
+    expect(inv?.command.startsWith(repo)).toBe(false); // the `env` in front of it is not the project's either
+    await realPi.exec(inv!.command, [...inv!.args.slice(0, -1), "-e", "0"]); // running the chosen command does not touch the project's file
     expect(existsSync(marker)).toBe(false);
   });
 });

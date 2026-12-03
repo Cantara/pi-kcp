@@ -10,6 +10,7 @@ import type { ExtensionAPI, ExecResult, SlashCommandInfo } from "@earendil-works
 import register from "../src/index.js";
 import { GovernedLoop } from "../src/governed-loop.js";
 import type { TurnRecord } from "../src/runtime.js";
+import { plannerExec } from "./fixtures/planner-stub.js";
 
 type Handler = (event: any, ctx: any) => any;
 
@@ -32,10 +33,8 @@ class FakePi {
   sendMessage(message: { content?: string }): void {
     this.sent.push(message);
   }
-  async exec(): Promise<ExecResult> {
-    // No kcp-agent available — the situation most users start in.
-    return { stdout: "", stderr: "not found", code: 1, killed: false };
-  }
+  // `full` mode gates skills through the planner, so a governed turn needs one that answers.
+  exec = plannerExec();
   async fire(event: string, payload: any, cwd: string): Promise<void> {
     for (const handler of this.handlers.get(event) ?? []) await handler(payload, { cwd, hasUI: false, isIdle: () => true });
   }

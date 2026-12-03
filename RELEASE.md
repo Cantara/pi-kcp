@@ -1,5 +1,63 @@
 # Release notes
 
+## 0.16.0 — the pin covers what the agent loads, and a run with no planner is no longer called governed — 2026-12-03
+
+**Upgrade notes (behaviour changes)**
+
+- Pi `>= 0.87.0` is required (it was `>= 0.80.6`); pi-kcp is built and tested against Pi 1.8.0. From 0.87.0 Pi defers a
+  run requested from an `agent_settled` handler until that settle has finished, which skill scoping relies on; from 1.2.0
+  `before_agent_start` marks every run start and pi-kcp uses that. What to do: upgrade Pi
+  (`@earendil-works/pi-coding-agent`) to 0.87.0 or later; 1.2.0 or later is recommended.
+- A `governance: "full"` turn whose planner produced no trace is now reported as ungoverned; it used to read as
+  governed, with `gated: false` on the plan stage as the only sign. This covers both causes: no kcp-agent was found, and
+  the installed kcp-agent does not support `plan --trace`. In either case no skill was checked against the planner's
+  gates, which is what `full` mode promises. The plan stage is recorded `skipped` with the cause, and the announcement
+  and `/kcp evidence` name it. Nothing new is blocked: tool-call conformance runs as before. Who is affected: anyone who
+  set `governance: "full"` without a working kcp-agent, and callers of `isGoverned`/`ungovernedReason` on such turns,
+  including `pi-kcp-persona-turn`, which exits "ungoverned" for a `full` workspace with no planner. The default mode,
+  `"tool"`, and `"off"` are unchanged. What to do: install kcp-agent (or upgrade one that lacks `plan --trace`) and point
+  to it with `agentCli` in `~/.pi/kcp.json` or `KCP_AGENT_CLI`; or choose `"tool"` mode (`/kcp govern tool`).
+- In `governance: "full"`, a run started with `pi.sendMessage(..., { triggerTurn: true })` on Pi `>= 1.2.0` has a plan
+  stage of its own: the planner is asked about the message's text when it is a non-empty string. A message with no text
+  has its plan stage recorded `skipped` with the reason "this run has no prompt text", so that turn reads as ungoverned.
+- `NODE_OPTIONS` and `NODE_PATH` no longer reach the agent. A `.js` agent, and any agent you have pinned, is started as
+  `/usr/bin/env -u NODE_OPTIONS -u NODE_PATH <agent>`; before, either variable made Node load code that no pin covers.
+  pi-kcp says so once per session when `NODE_OPTIONS` is set. If you relied on `NODE_OPTIONS` to configure the agent's
+  Node (memory limits, certificates), that no longer applies to it. An unpinned agent that is not a `.js` file is started
+  as before.
+
+**New**
+
+- `agentTreeSha256` in `~/.pi/kcp.json`, or `KCP_AGENT_TREE_SHA256`: a pin for the kcp-agent's package directory and the
+  packages it depends on, every file and symlink (digest `kcp-agent-tree-v1`, specified in USERGUIDE.md). It is computed
+  in full on every lookup, with no cache, and the agent is used only while it matches. `agentSha256` keeps its meaning; if
+  both are set, both must match. A pin in the repository's own `.pi/kcp.json` is ignored. Installing or upgrading
+  kcp-agent or one of its dependencies changes the digest, and the agent is refused until you pin the new value.
+- `/kcp agent digest` prints the installed agent's path, its file sha-256 and its tree digest, ready to copy into
+  `~/.pi/kcp.json`. USERGUIDE.md has the same computation in shell.
+
+**Fixed**
+
+- On Pi `>= 1.2.0`, a run started with `pi.sendMessage(..., { triggerTurn: true })` was handled as if a prompt had
+  started it. Pi announces such a run with `before_agent_start` and `messageType: "custom"`; pi-kcp now starts it with no
+  skill in force, no refused choice and no planner trace, and does not count it as the start of the last observed prompt.
+  Before, a custom run that followed a prompt which never started a run kept that prompt's `/skill:` selection, and in
+  `full` mode its plan stage errored because a custom run has no `prompt`. A run with `messageType: "user"`, or with none
+  (Pi before 1.2.0), is handled as before.
+- #80 (a run started from inside an `agent_settled` handler kept the previous prompt's skill) is resolved on Pi
+  `>= 0.87.0`: Pi defers such a run until the settle has finished. No run id from Pi is needed.
+
+**Not covered**
+
+- The `node` binary that runs the agent, and a change made between hashing and running (the agent is hashed, then started
+  by path, and Node reads each module later still): someone who can write those files with your permissions and times it
+  is not caught. A pinned agent that is not run by `node` is covered for its one file only.
+- A trace that parses to no units (malformed output, or a manifest with no units) is recorded as gated and admits every
+  skill; it is not yet told apart from a genuinely empty manifest.
+- Every `full`-mode prompt is announced ungoverned at the close of its first round for "synthesize, ground", because
+  `agent_end` arrives after the round closes. The announcement is noisy, not wrong.
+- A `.git` that exists before the first lookup still counts as the project root.
+
 ## 0.15.0 — a repository can no longer lower your governance or choose where your prompts go — 2026-12-03
 
 A minor release: two kinds of behaviour change, listed first, then what is new and what is fixed.

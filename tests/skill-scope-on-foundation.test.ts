@@ -33,7 +33,7 @@ class FakePi {
   }
   sendMessage(): void {}
   async exec(): Promise<ExecResult> {
-    return { stdout: "{}", stderr: "", code: 0, killed: false };
+    return { stdout: "{}", stderr: "", code: 0, killed: false, truncated: false };
   }
   async fire(event: string, payload: any, cwd: string, isIdle = true): Promise<any> {
     let result: any;

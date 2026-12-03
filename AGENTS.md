@@ -27,6 +27,7 @@ The supported command surface is:
 /kcp plan <intent>
 /kcp validate
 /kcp init
+/kcp agent digest
 ```
 
 `knowledge.yaml` is the project's own KCP manifest. Keep it valid whenever agent-facing documentation or skills change.

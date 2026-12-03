@@ -36,6 +36,7 @@ import { isTraceparent } from "../src/correlation.js";
 import { digest } from "../src/evidence.js";
 import { deliberateSystemPrompt, parseModelJson, sanitizeJsonControlChars } from "../src/wrapper-deliberate.js";
 import { DELIBERATE_SYSTEM as GATEWAY_DELIBERATE_SYSTEM } from "./fixtures/gateway-deliberate-system.reference.mjs";
+import { plannerExec } from "./fixtures/planner-stub.js";
 
 type Handler = (event: any, ctx: any) => any;
 
@@ -56,9 +57,8 @@ class FakePi {
     return [];
   }
   sendMessage(): void {}
-  async exec(): Promise<ExecResult> {
-    return { stdout: "{}", stderr: "", code: 0, killed: false };
-  }
+  // `full` mode gates skills through the planner, so a governed turn needs one that answers.
+  exec = plannerExec();
   async fire(event: string, payload: any, cwd: string): Promise<any> {
     let result: any;
     for (const handler of this.handlers.get(event) ?? []) result = await handler(payload, { cwd, hasUI: false, isIdle: () => true });

@@ -24,7 +24,7 @@ class FakePi {
   }
   sendMessage(): void {}
   async exec(): Promise<ExecResult> {
-    return { stdout: "{}", stderr: "", code: 0, killed: false };
+    return { stdout: "{}", stderr: "", code: 0, killed: false, truncated: false };
   }
   async fire(e: string, p: any, cwd: string): Promise<any> {
     let r: any;

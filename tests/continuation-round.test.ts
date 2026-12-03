@@ -17,6 +17,7 @@ import register, { passThroughChecker, type KcpConfig } from "../src/index.js";
 import type { ConformanceChecker } from "../src/conformance.js";
 import { ALL_STAGES, expectedStagesFor, type TurnRecord, ungovernedReason } from "../src/runtime.js";
 import { GovernedLoop } from "../src/governed-loop.js";
+import { plannerExec } from "./fixtures/planner-stub.js";
 
 type Handler = (event: any, ctx: any) => any;
 
@@ -33,9 +34,8 @@ class FakePi {
     return [];
   }
   sendMessage(): void {}
-  async exec(): Promise<ExecResult> {
-    return { stdout: "{}", stderr: "", code: 0, killed: false };
-  }
+  // `full` mode gates skills through the planner, so a governed turn needs one that answers.
+  exec = plannerExec();
   async fire(event: string, payload: any, cwd: string): Promise<any> {
     let result: any;
     for (const handler of this.handlers.get(event) ?? []) result = await handler(payload, { cwd, hasUI: false });
