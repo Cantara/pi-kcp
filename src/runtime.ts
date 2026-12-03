@@ -208,14 +208,28 @@ export function violatedStages(record: TurnRecord): Stage[] {
 }
 
 /**
- * A turn is governed when every stage reported, none of them broke, and every decision
- * was honoured. A `blocked` stage is governance succeeding, so it counts as governed.
+ * The plan stage of a turn that owes one, when it reported `skipped`: the planner produced
+ * no trace (no kcp-agent, or one without `plan --trace`), so no skill was checked against
+ * its gates. `full` mode promises that check, so such a turn is not governed. Only a turn
+ * whose expected stages include `plan` is judged: `tool` and `off` never promised it, and
+ * neither does a continuation round.
+ */
+export function planNotGated(record: TurnRecord): StageDecision | undefined {
+  if (!record.expectedStages.includes("plan")) return undefined;
+  return record.decisions.find((d) => d.stage === "plan" && d.status === "skipped");
+}
+
+/**
+ * A turn is governed when every stage reported, none of them broke, every decision was
+ * honoured, and a plan stage it owed actually gated. A `blocked` stage is governance
+ * succeeding, so it counts as governed.
  */
 export function isGoverned(record: TurnRecord): boolean {
   return (
     violatedStages(record).length === 0 &&
     erroredStages(record).length === 0 &&
-    missingStages(record).length === 0
+    missingStages(record).length === 0 &&
+    planNotGated(record) === undefined
   );
 }
 
@@ -229,8 +243,15 @@ export function ungovernedReason(record: TurnRecord): string | undefined {
   const errored = erroredStages(record);
   if (errored.length > 0) return `stage gate errored: ${errored.join(", ")}`;
 
-  const missing = missingStages(record);
-  if (missing.length > 0) return `stage never reached the ledger: ${missing.join(", ")}`;
+  // A plan stage that did not gate is a settled fact about the turn, and the one the user
+  // can act on; a missing stage may still arrive late (synthesize/ground at `agent_end`).
+  // When both hold, both are reported, the settled one first.
+  const reasons: string[] = [];
+  const notGated = planNotGated(record);
+  if (notGated) reasons.push(`plan stage did not gate: ${notGated.reason ?? "the planner produced no trace, so no skill was checked against its gates"}`);
 
-  return undefined;
+  const missing = missingStages(record);
+  if (missing.length > 0) reasons.push(`stage never reached the ledger: ${missing.join(", ")}`);
+
+  return reasons.length > 0 ? reasons.join("; ") : undefined;
 }

@@ -277,11 +277,13 @@ export class GovernedLoop {
    * early-failure leak). Pi's real order for a genuine prompt is `input` →
    * `before_agent_start` → `agent_start`; `input` alone only *observes* a prompt, it does
    * not confirm one will ever run — `prompt()` can still throw before `before_agent_start`
-   * (model/auth validation) or during it. A `triggerTurn` run skips `input` and
-   * `before_agent_start` entirely and goes straight to `agent_start`
+   * (model/auth validation) or during it. A `triggerTurn` run skips `input`, and before Pi
+   * 1.2.0 it skips `before_agent_start` too and goes straight to `agent_start`
    * (`_runAgentPrompt(appMessage)`, agent-session.js:1069), so its absence is the
    * discriminator {@link onAgentStart} needs: a run only "owns" the latest observed input
-   * if `before_agent_start` actually ran for it.
+   * if `before_agent_start` actually ran for it. From Pi 1.2.0 a `triggerTurn` run does get
+   * a `before_agent_start`, marked `messageType: "custom"`; that one is routed to
+   * {@link onInputlessRunStart}, which leaves this field alone.
    */
   private consumedGeneration: number | undefined;
 
@@ -658,6 +660,23 @@ export class GovernedLoop {
   }
 
   /**
+   * Mark the start of a run that has no user input of its own. From Pi 1.2.0,
+   * `before_agent_start` also fires for a run started by
+   * `pi.sendMessage(..., { triggerTurn: true })`, with `messageType: "custom"`. Such a run
+   * was not preceded by `input`, so nothing observed there belongs to it: it starts with no
+   * skill in force, no refused choice and no trace.
+   *
+   * Deliberately does NOT touch {@link consumedGeneration}: an input that was observed but
+   * never ran (see {@link onBeforeAgentStart}) stays unconfirmed, so this run does not
+   * adopt it at {@link onAgentStart}.
+   */
+  onInputlessRunStart(): void {
+    this.activeSkill = undefined;
+    this.refusedChoice = undefined;
+    this.tracedUnits = undefined;
+  }
+
+  /**
    * Mark the outermost start of a Pi run (`agent_start`) — NOT every `agent_start`: Pi
    * re-emits it for each in-prompt retry/`continue()` too (no new `input` in between), and
    * those must not re-enter this method (guarded by {@link runActive}).
@@ -666,9 +685,9 @@ export class GovernedLoop {
    * ever starts (model/auth validation, or `handled`), `agent_settled` never fires for it
    * either, so {@link endPrompt} never runs — whatever {@link observeInput} set (or left
    * over from before it) is still sitting there. A later run started with no `input` at
-   * all (e.g. `sendCustomMessage({ triggerTurn: true })`, which skips `input` and
-   * `before_agent_start` entirely and goes straight to `agent_start`) would otherwise
-   * silently inherit it. Fix: clear unless {@link onBeforeAgentStart} actually ran for the
+   * all (e.g. `sendCustomMessage({ triggerTurn: true })`, which skips `input` and, before
+   * Pi 1.2.0, `before_agent_start` too; see {@link onInputlessRunStart} for Pi >= 1.2.0)
+   * would otherwise silently inherit it. Fix: clear unless {@link onBeforeAgentStart} actually ran for the
    * CURRENT {@link promptGeneration} — a run that starts without that confirmation has
    * nothing of its own to inherit.
    *

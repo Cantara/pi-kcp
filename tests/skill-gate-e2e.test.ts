@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExecResult, SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 
-import register, { resetCapabilityCache, type KcpConfig } from "../src/index.js";
+import register, { PLANNER_NO_TRACE_REASON, resetCapabilityCache, ungovernedReason, type KcpConfig } from "../src/index.js";
 import { GovernedLoop } from "../src/governed-loop.js";
 import type { SkillSelected } from "../src/skill-detection.js";
 
@@ -56,16 +56,16 @@ class FakePi {
   async exec(command: string, args: string[]): Promise<ExecResult> {
     this.execCalls.push([command, ...args]);
     if (command.split("/").pop() === "which" || args.includes("--version")) { // run by its absolute system path
-      return { stdout: "/usr/local/bin/kcp-agent", stderr: "", code: 0, killed: false };
+      return { stdout: "/usr/local/bin/kcp-agent", stderr: "", code: 0, killed: false, truncated: false };
     }
     if (args.includes("--help")) {
       const help = this.traceFlagSupported ? PLAN_HELP : PLAN_HELP.replace("  --trace             Emit per-unit gate verdicts\n", "");
-      return { stdout: help, stderr: "", code: 0, killed: false };
+      return { stdout: help, stderr: "", code: 0, killed: false, truncated: false };
     }
     if (args.includes("--trace")) {
-      return { stdout: this.trace, stderr: "", code: 0, killed: false };
+      return { stdout: this.trace, stderr: "", code: 0, killed: false, truncated: false };
     }
-    return { stdout: "{}", stderr: "", code: 0, killed: false };
+    return { stdout: "{}", stderr: "", code: 0, killed: false, truncated: false };
   }
   async fire(event: string, payload: any, cwd: string): Promise<any> {
     let result: any;
@@ -181,15 +181,20 @@ describe("the plan stage gates skills through the planner", () => {
     expect(plan.detail).toMatchObject({ gated: true, units: 1, revokedSkill: "deploy" });
   });
 
-  // An agent that predates --trace must not turn every turn into a governance failure.
+  // An agent that predates --trace is not a broken gate, so the stage does not error and no
+  // skill is refused. But no skill was checked against the planner's gates either, which is
+  // what `full` mode promises: the stage is `skipped` with the cause, and the turn reads
+  // ungoverned (tests/full-mode-planner.test.ts covers the turn-level reading).
   it("records gated:false rather than erroring when --trace is unsupported", async () => {
     const { pi, loop, refused } = wire();
     pi.traceFlagSupported = false;
     await upToPlan(pi);
 
     const plan = loop.turnRecord().decisions.find((d) => d.stage === "plan")!;
-    expect(plan.status).toBe("ok");
+    expect(plan.status).toBe("skipped");
+    expect(plan.reason).toBe(PLANNER_NO_TRACE_REASON);
     expect(plan.detail).toMatchObject({ gated: false });
+    expect(ungovernedReason(loop.turnRecord())).toContain(PLANNER_NO_TRACE_REASON);
     expect(loop.currentSkill()?.skillName).toBe("deploy");
     expect(refused).toEqual([]);
   });

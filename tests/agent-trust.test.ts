@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { agentNotFoundMessage, findAgentInvocation, parseConfig, resetTrustNotices } from "../src/index.js";
+import { underNode } from "./helpers/agent-invocation.js";
 
 // Trust for a repo-local kcp-agent may only come from sources the repository cannot write:
 // the environment, or the user-level ~/.pi/kcp.json. Planted binaries are never executed
@@ -93,7 +94,7 @@ describe("repo-local kcp-agent requires explicit trust", () => {
     expect(await findAgentInvocation(noWhichPi, repo, { ...base0(), agentCli: repoCli }, { notify })).toBeUndefined();
     expect(notices.join("\n")).toContain(repoCli);
     process.env.KCP_TRUST_LOCAL_AGENT = "1";
-    expect((await findAgentInvocation(noWhichPi, repo, { ...base0(), agentCli: repoCli }, { notify }))?.args).toEqual([repoCli]);
+    expect(underNode(await findAgentInvocation(noWhichPi, repo, { ...base0(), agentCli: repoCli }, { notify })).args).toEqual([repoCli]);
   });
 
   it("user-level agentCli and KCP_AGENT_CLI work without any trust flag and beat repo candidates", async () => {
@@ -102,9 +103,9 @@ describe("repo-local kcp-agent requires explicit trust", () => {
     writeFileSync(userCli, "// user\n");
     writeFileSync(envCli, "// env\n");
     userConfig({ agentCli: userCli });
-    expect((await findAgentInvocation(noWhichPi, repo, base0(), { notify }))?.args).toEqual([userCli]);
+    expect(underNode(await findAgentInvocation(noWhichPi, repo, base0(), { notify })).args).toEqual([userCli]);
     process.env.KCP_AGENT_CLI = envCli;
-    expect((await findAgentInvocation(noWhichPi, repo, base0(), { notify }))?.args).toEqual([envCli]);
+    expect(underNode(await findAgentInvocation(noWhichPi, repo, base0(), { notify })).args).toEqual([envCli]);
   });
 
   // The PATH fallback (`which kcp-agent`) is repo-controllable too: a repo-relative PATH entry

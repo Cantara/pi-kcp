@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { underNode } from "./helpers/agent-invocation.js";
 import {
   agentInvocationForPath,
   extractRecallQuery,
@@ -82,7 +83,7 @@ describe("plan JSON contract", () => {
 
 describe("command help", () => {
   it("documents every supported command", () => {
-    for (const command of ["/kcp help", "/kcp health", "/kcp recall", "/kcp plan", "/kcp validate", "/kcp init"]) {
+    for (const command of ["/kcp help", "/kcp health", "/kcp recall", "/kcp plan", "/kcp validate", "/kcp init", "/kcp agent digest"]) {
       expect(KCP_HELP).toContain(command);
     }
   });
@@ -200,9 +201,8 @@ describe("findAgentInvocation — local node_modules/.bin resolution", () => {
       const configuredPath = join(root, "node_modules", "kcp-agent-stub.js");
       const invocation = await findAgentInvocation(explodingPi, root, { ...baseConfig, agentCli: configuredPath });
       // a `.js` agent runs under an absolute node path resolved outside the project, not a bare PATH lookup
-      expect(isAbsolute(invocation?.command ?? "")).toBe(true);
-      expect(basename(invocation?.command ?? "")).toBe("node");
-      expect(invocation?.args).toEqual([configuredPath]);
+      // (and that node is started through an absolute `env` that removes NODE_OPTIONS and NODE_PATH)
+      expect(underNode(invocation).args).toEqual([configuredPath]);
     } finally {
       cleanup();
     }
@@ -352,9 +352,9 @@ describe("local kcp-agent lookup is bounded to the project root", () => {
       writeFileSync(cfgPath, "// cfg\n");
       writeFileSync(envPath, "// env\n");
       delete process.env.KCP_AGENT_CLI;
-      expect((await findAgentInvocation(noWhichPi, repo, { ...baseConfig, agentCli: cfgPath }))?.args).toEqual([cfgPath]);
+      expect(underNode(await findAgentInvocation(noWhichPi, repo, { ...baseConfig, agentCli: cfgPath })).args).toEqual([cfgPath]);
       process.env.KCP_AGENT_CLI = envPath;
-      expect((await findAgentInvocation(noWhichPi, repo, { ...baseConfig, agentCli: undefined }))?.args).toEqual([envPath]);
+      expect(underNode(await findAgentInvocation(noWhichPi, repo, { ...baseConfig, agentCli: undefined })).args).toEqual([envPath]);
     } finally {
       if (saved === undefined) delete process.env.KCP_AGENT_CLI;
       else process.env.KCP_AGENT_CLI = saved;

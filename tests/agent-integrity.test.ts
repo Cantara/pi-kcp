@@ -5,12 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { findAgentInvocation, parseConfig, resetTrustNotices } from "../src/index.js";
+import { scrubbed, underNode } from "./helpers/agent-invocation.js";
 
 // An agent the user has pinned by sha-256 is used only while the file still has that hash. The expected hash comes
 // from the user's own configuration or environment, never from the repository.
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const noExec = { exec: async () => ({ code: 1, stdout: "", stderr: "" }) } as unknown as ExtensionAPI;
-const KEYS = ["HOME", "KCP_AGENT_CLI", "KCP_AGENT_SHA256", "KCP_TRUST_LOCAL_AGENT"] as const;
+const KEYS = ["HOME", "KCP_AGENT_CLI", "KCP_AGENT_SHA256", "KCP_AGENT_TREE_SHA256", "KCP_TRUST_LOCAL_AGENT", "NODE_OPTIONS", "NODE_PATH"] as const;
 
 describe("agent integrity pin", () => {
   const saved: Record<string, string | undefined> = {};
@@ -35,8 +36,7 @@ describe("agent integrity pin", () => {
     writeFileSync(agent, "// the agent\n");
     process.env.HOME = join(base, "home");
     process.env.KCP_AGENT_CLI = agent;
-    delete process.env.KCP_AGENT_SHA256;
-    delete process.env.KCP_TRUST_LOCAL_AGENT;
+    for (const k of ["KCP_AGENT_SHA256", "KCP_AGENT_TREE_SHA256", "KCP_TRUST_LOCAL_AGENT", "NODE_OPTIONS", "NODE_PATH"]) delete process.env[k];
     notices.length = 0;
     resetTrustNotices();
   });
@@ -49,18 +49,18 @@ describe("agent integrity pin", () => {
   });
 
   it("without a pin the agent is used as before", async () => {
-    expect((await find())?.args).toEqual([agent]);
+    expect(underNode(await find()).args).toEqual([agent]);
   });
 
   it("a pin in the user's configuration that matches the file lets it run", async () => {
     writeUser({ agentSha256: sha("// the agent\n") });
-    expect((await find())?.args).toEqual([agent]);
+    expect(underNode(await find()).args).toEqual([agent]);
     expect(notices).toEqual([]);
   });
 
   it("a pin in the environment that matches the file lets it run", async () => {
     process.env.KCP_AGENT_SHA256 = sha("// the agent\n");
-    expect((await find())?.args).toEqual([agent]);
+    expect(underNode(await find()).args).toEqual([agent]);
   });
 
   it("a hash that does not match refuses the agent, naming the path and the hash it has", async () => {
@@ -69,11 +69,12 @@ describe("agent integrity pin", () => {
     expect(notices.length).toBe(1);
     expect(notices[0]).toContain(agent);
     expect(notices[0]).toContain(sha("// the agent\n"));
+    expect(notices[0]).toContain("The pin covers this file only; set agentTreeSha256 to cover the package and its dependencies (/kcp agent digest).");
   });
 
   it("the pin is compared case-insensitively and surrounding whitespace is ignored", async () => {
     process.env.KCP_AGENT_SHA256 = `  ${sha("// the agent\n").toUpperCase()}\n`;
-    expect((await find())?.args).toEqual([agent]);
+    expect(underNode(await find()).args).toEqual([agent]);
   });
 
   it("a pin that is not a sha-256 refuses every agent instead of being ignored", async () => {
@@ -84,14 +85,14 @@ describe("agent integrity pin", () => {
 
   it("a pin in the repository's own .pi/kcp.json is ignored", async () => {
     writeFileSync(join(repo, ".pi", "kcp.json"), JSON.stringify({ agentSha256: sha("something else") }));
-    expect((await find())?.args).toEqual([agent]);
+    expect(underNode(await find()).args).toEqual([agent]);
   });
 
   it("a file changed after it was first accepted is checked again and refused", async () => {
     process.env.KCP_AGENT_SHA256 = sha("// the agent\n");
-    expect((await find())?.args).toEqual([agent]);
+    expect(underNode(await find()).args).toEqual([agent]);
     writeFileSync(agent, "// the agent\n"); // same bytes, new write: still accepted
-    expect((await find())?.args).toEqual([agent]);
+    expect(underNode(await find()).args).toEqual([agent]);
     writeFileSync(agent, "// changed!!!\n");
     utimesSync(agent, new Date(), new Date(Date.now() + 5000)); // an edit that keeps size and time cannot hide
     expect(await find()).toBeUndefined();
@@ -99,7 +100,7 @@ describe("agent integrity pin", () => {
 
   it("an edit of the same size and modification time is still caught", async () => {
     process.env.KCP_AGENT_SHA256 = sha("// the agent\n");
-    expect((await find())?.args).toEqual([agent]);
+    expect(underNode(await find()).args).toEqual([agent]);
     const { mtime } = (await import("node:fs")).statSync(agent);
     writeFileSync(agent, "// THE AGENT\n"); // same length
     utimesSync(agent, mtime, mtime);
@@ -111,7 +112,7 @@ describe("agent integrity pin", () => {
     writeFileSync(second, "// second\n");
     writeUser({ agentCli: second });
     process.env.KCP_AGENT_SHA256 = sha("// second\n");
-    expect((await find())?.args).toEqual([second]);
+    expect(underNode(await find()).args).toEqual([second]);
   });
 
   it("the file is hashed where a symlink leads", async () => {
@@ -119,7 +120,7 @@ describe("agent integrity pin", () => {
     symlinkSync(agent, link);
     process.env.KCP_AGENT_CLI = link;
     process.env.KCP_AGENT_SHA256 = sha("// the agent\n");
-    expect((await find())?.args).toEqual([link]);
+    expect(underNode(await find()).args).toEqual([link]);
     process.env.KCP_AGENT_SHA256 = sha("// other\n");
     expect(await find()).toBeUndefined();
   });
@@ -132,7 +133,7 @@ describe("agent integrity pin", () => {
     const viaWhich = { exec: async () => ({ code: 0, stdout: `${outside}\n`, stderr: "" }) } as unknown as ExtensionAPI;
     const lookup = () => findAgentInvocation(viaWhich, repo, cfg(), { notify });
     process.env.KCP_AGENT_SHA256 = sha("#!/bin/sh\n");
-    expect((await lookup())?.command).toBe(outside);
+    expect(scrubbed(await lookup())).toEqual([outside]); // a pinned agent of any kind starts without NODE_OPTIONS and NODE_PATH
     process.env.KCP_AGENT_SHA256 = sha("something else");
     expect(await lookup()).toBeUndefined();
   });

@@ -41,6 +41,7 @@ Install or load the extension, then use:
 /kcp plan <intent>
 /kcp validate
 /kcp init
+/kcp agent digest
 ```
 
 `/kcp recall` and `/kcp plan` add their result to the next Pi turn as a context message. Plans are requested from kcp-agent with `--json` and rejected if the response is not structured JSON. Recall-shaped prompts (for example, “what did we decide about deployment?”) are augmented automatically when the local kcp-memory HTTP daemon is available. Recall failures are silent and never block a prompt.
@@ -92,7 +93,7 @@ All fields are optional. Configuration values are validated; an invalid `.pi/kcp
 
 **Your settings, and a repository's.** A repository's `.pi/kcp.json` is applied on top of your own `~/.pi/kcp.json`, which may set `enabled`, `governance` and `memoryUrl` as your baseline. For a project you have not trusted (same trust as below), the repository can ask for more governance but not less: its `memoryUrl` (where recall sends your prompt text) and any governance mode below yours are ignored, each with a notice. A trusted project is applied in full.
 
-**Pinning the agent.** Set `"agentSha256": "<hex>"` in `~/.pi/kcp.json`, or `KCP_AGENT_SHA256` in the environment, to the sha-256 of the kcp-agent file (`sha256sum /path/to/cli.js`). The file is hashed on every lookup and used only while it matches; a mismatch is reported with the hash found. The pin covers the file that is run, not what it loads, and a pin in the repository's own file is ignored.
+**Pinning the agent.** Two pins, set in `~/.pi/kcp.json` or the environment; a pin in the repository's own file is ignored. `"agentSha256"` (`KCP_AGENT_SHA256`) is the sha-256 of the kcp-agent file that is run, and covers that file only. `"agentTreeSha256"` (`KCP_AGENT_TREE_SHA256`) is a digest of the agent's package directory and the packages it depends on, every file and symlink. `/kcp agent digest` prints both values for the installed agent. Whatever is pinned is hashed in full on every lookup and the agent is used only while it matches; a mismatch is reported with the path and the digest found, and if both pins are set both must match. After installing or upgrading kcp-agent or one of its dependencies, run `/kcp agent digest` and pin the new tree digest. A `.js` agent, and any pinned agent, is started without `NODE_OPTIONS` and `NODE_PATH`. Not covered: the `node` binary itself, and a change made between hashing and running. Details and the digest algorithm: [USERGUIDE.md](USERGUIDE.md#pinning-the-kcp-agent).
 
 **Trusting a repo-local kcp-agent.** kcp-agent makes the governance decisions, so a repository must not be able to choose it. A repo-local binary or a repo `.pi/kcp.json` `agentCli` is used only if you trust it from a source the repo cannot write: `KCP_TRUST_LOCAL_AGENT=1`, or `~/.pi/kcp.json` with `"trustLocalAgent": true` or `"trustedProjects": ["/real/path/to/project"]`. A `trustLocalAgent` key in the repo's own `.pi/kcp.json` is ignored. When an untrusted repo-local agent is skipped, pi-kcp says so once per session.
 

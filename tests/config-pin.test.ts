@@ -9,6 +9,7 @@ import { join } from "node:path";
 import type { ExtensionAPI, ExecResult, SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 
 import register from "../src/index.js";
+import { plannerExec } from "./fixtures/planner-stub.js";
 
 type Handler = (event: any, ctx: any) => any;
 
@@ -37,9 +38,8 @@ class FakePi {
   sendMessage(message: Sent): void {
     this.sent.push(message);
   }
-  async exec(): Promise<ExecResult> {
-    return { stdout: "{}", stderr: "", code: 0, killed: false };
-  }
+  // `full` mode gates skills through the planner, so a governed turn needs one that answers.
+  exec = plannerExec();
   private ctx(cwd: string): any {
     const id = this.sessionId;
     return {

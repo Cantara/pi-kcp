@@ -216,7 +216,7 @@ describe("register() wallet injection (#139)", () => {
     getCommands(): SlashCommandInfo[] { return []; }
     getAllTools(): unknown[] { return []; }
     sendMessage(message: unknown): void { this.sent.push(message); }
-    async exec(): Promise<ExecResult> { return { stdout: "", stderr: "", code: 0, killed: false }; }
+    async exec(): Promise<ExecResult> { return { stdout: "", stderr: "", code: 0, killed: false, truncated: false }; }
     async fire(event: string, payload: any, c: any = { cwd: "/repo" }): Promise<any> {
       let result: any;
       for (const handler of this.handlers.get(event) ?? []) result = await handler(payload, c);

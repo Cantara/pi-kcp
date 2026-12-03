@@ -7,6 +7,7 @@ import type { ExtensionAPI, ExecResult, SlashCommandInfo } from "@earendil-works
 
 import register from "../src/index.js";
 import { GovernedLoop } from "../src/governed-loop.js";
+import { plannerExec } from "./fixtures/planner-stub.js";
 
 type Handler = (event: any, ctx: any) => any;
 
@@ -29,9 +30,8 @@ class FakePi {
   sendMessage(message: { content?: string }): void {
     this.sent.push(message);
   }
-  async exec(): Promise<ExecResult> {
-    return { stdout: "{}", stderr: "", code: 0, killed: false };
-  }
+  // `full` mode gates skills through the planner, so a governed turn needs one that answers.
+  exec = plannerExec();
   async fire(event: string, payload: any, cwd: string): Promise<any> {
     let result: any;
     for (const handler of this.handlers.get(event) ?? []) {

@@ -42,10 +42,10 @@ class FakePi {
   async exec(command: string, args: string[]): Promise<ExecResult> {
     this.execCalls.push({ command, args });
     if (command.split("/").pop() === "which") { // run by its absolute system path
-      return { stdout: "/usr/local/bin/kcp-agent", stderr: "", code: 0, killed: false };
+      return { stdout: "/usr/local/bin/kcp-agent", stderr: "", code: 0, killed: false, truncated: false };
     }
     // kcp-agent plan invocation → return valid plan JSON.
-    return { stdout: '{"schemaVersion":1,"kind":"plan","task":"ship"}', stderr: "", code: 0, killed: false };
+    return { stdout: '{"schemaVersion":1,"kind":"plan","task":"ship"}', stderr: "", code: 0, killed: false, truncated: false };
   }
 
   async fire(event: string, payload: any, ctx: any = { cwd: "/repo", hasUI: false, isIdle: () => true }): Promise<any> {

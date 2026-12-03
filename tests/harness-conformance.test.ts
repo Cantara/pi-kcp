@@ -223,7 +223,7 @@ describe("register() default wiring is harness-backed and fail-closed", () => {
     }
     sendMessage(): void {}
     async exec(): Promise<ExecResult> {
-      return { stdout: "", stderr: "", code: 1, killed: false };
+      return { stdout: "", stderr: "", code: 1, killed: false, truncated: false };
     }
     async fire(event: string, payload: any, fireCtx: any): Promise<any> {
       let result: any;

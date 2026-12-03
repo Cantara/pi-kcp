@@ -1,9 +1,8 @@
-import { createHash } from "node:crypto";
 import { access, open } from "node:fs/promises";
 import { constants, accessSync, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { ExtensionAPI, SlashCommandInfo } from "@earendil-works/pi-coding-agent";
+import type { BeforeAgentStartCustomEvent, ExtensionAPI, SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 import { type GovernanceDecision, GovernedLoop } from "./governed-loop.js";
 import { missingStages, type GateFailurePosture, type GovernanceMode, TOOL_STAGES, type TurnRecord, ungovernedReason } from "./runtime.js";
 import { digest } from "./evidence.js";
@@ -12,6 +11,7 @@ import type { SkillSelected } from "./skill-detection.js";
 import { type ConformanceChecker } from "./conformance.js";
 import { HarnessConformanceChecker } from "./harness-conformance.js";
 import { supportsFlag } from "./agent-capability.js";
+import { agentTreeDigest, fileSha256, TreeDigestNotApplicableError } from "./agent-digest.js";
 import { MockPaymentExecutor, MockWallet, type PaymentExecutor, type WalletProvider } from "./wallet.js";
 
 export { PassThroughChecker, passThroughChecker } from "./conformance.js";
@@ -237,6 +237,7 @@ export const KCP_HELP = `pi-kcp — KCP agent proficiency and ergonomics
 /kcp plan <intent>        Add a deterministic knowledge plan to the next turn
 /kcp validate             Validate the project's knowledge.yaml
 /kcp init                 Create knowledge.yaml without overwriting an existing file
+/kcp agent digest         Print the kcp-agent's file and tree digests, for agentSha256 / agentTreeSha256
 /kcp govern <full|tool|off|status>  Set how much of the governed cycle runs
 /kcp evidence [n]         Show the stage record for the last n governed turns`;
 
@@ -520,7 +521,7 @@ interface PathGuard {
   trusted: boolean;
   /** Raise the once-per-session "untrusted repo-local agent skipped" notice for these paths. */
   announce: (paths: string[]) => void;
-  /** The user's sha-256 pin, when set: a hit that does not match it is not used. */
+  /** The user's pins, when set: a hit that does not match them is not used. */
   accept?: (path: string) => boolean;
 }
 
@@ -575,7 +576,7 @@ export function resolveNodeCommand(cwd: string, pathVar: string | undefined = pr
   return basename(process.execPath).startsWith("node") && isExecutableFile(process.execPath) ? process.execPath : undefined;
 }
 
-async function commandInvocation(pi: ExtensionAPI, command: string, guard?: PathGuard): Promise<AgentInvocation | undefined> {
+async function commandPath(pi: ExtensionAPI, command: string, guard?: PathGuard): Promise<string | undefined> {
   const which = systemWhich();
   if (!which) return undefined;
   const result = await pi.exec(which, [command], { timeout: 2_000 });
@@ -590,7 +591,7 @@ async function commandInvocation(pi: ExtensionAPI, command: string, guard?: Path
     return undefined;
   }
   if (guard?.accept && !guard.accept(path)) return undefined;
-  return agentInvocationForPath(path);
+  return path;
 }
 
 /**
@@ -676,6 +677,8 @@ export interface UserAgentConfig {
   memoryUrl?: string;
   /** Expected sha-256 of the kcp-agent file, as the user wrote it (validated where it is used). */
   agentSha256?: string;
+  /** Expected `kcp-agent-tree-v1` digest of the agent's package and its dependencies (validated where it is used). */
+  agentTreeSha256?: string;
 }
 
 export function readUserAgentConfig(): UserAgentConfig {
@@ -692,6 +695,7 @@ export function readUserAgentConfig(): UserAgentConfig {
       governance: value.governance === "full" || value.governance === "tool" || value.governance === "off" ? value.governance : undefined,
       memoryUrl: typeof value.memoryUrl === "string" && isHttpUrl(value.memoryUrl) ? value.memoryUrl : undefined,
       agentSha256: typeof value.agentSha256 === "string" ? value.agentSha256 : undefined,
+      agentTreeSha256: typeof value.agentTreeSha256 === "string" ? value.agentTreeSha256 : undefined,
     };
   } catch {
     return {};
@@ -742,9 +746,64 @@ export function resetTrustNotices(): void {
 export interface FindAgentOptions {
   /** Where the once-per-session "untrusted repo-local agent skipped" notice goes. */
   notify?: (message: string) => void;
+  /** Choose the candidate as if no pin were set (`/kcp agent digest`: after an upgrade the pinned lookup finds nothing). */
+  ignorePins?: boolean;
 }
 
 let trustNoticeSink: ((message: string) => void) | undefined;
+
+function noticeSink(options: FindAgentOptions): (message: string) => void {
+  return options.notify ?? trustNoticeSink ?? ((message: string) => console.warn(message));
+}
+
+/** Raise a notice once per session per key. */
+function noticeOnce(notify: (message: string) => void, key: string, message: string): void {
+  if (announcedUntrusted.has(key)) return;
+  announcedUntrusted.add(key);
+  notify(message);
+}
+
+/** The user's pins, from the user's own configuration or environment (never from the repository), normalised. */
+export function readAgentPins(user: UserAgentConfig = readUserAgentConfig()): { file?: string; tree?: string } {
+  return {
+    file: (process.env.KCP_AGENT_SHA256 ?? user.agentSha256)?.trim().toLowerCase(),
+    tree: (process.env.KCP_AGENT_TREE_SHA256 ?? user.agentTreeSha256)?.trim().toLowerCase(),
+  };
+}
+
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/** Node reads these before the agent's first line runs, so they decide what code the agent process loads. */
+const NODE_ENVIRONMENT = ["NODE_OPTIONS", "NODE_PATH"] as const;
+
+/** System locations of `env`, run by absolute path for the same reason as `which`. */
+const SYSTEM_ENV = ["/usr/bin/env", "/bin/env"];
+
+/**
+ * Start the agent with NODE_OPTIONS and NODE_PATH removed from its environment: the host passes its own environment
+ * to the agent, and either variable makes Node load code that no pin covers. Without a usable `env` the agent is
+ * started directly only when neither variable is set.
+ */
+function withoutNodeEnvironment(invocation: AgentInvocation, notify: (message: string) => void): AgentInvocation | undefined {
+  const present = NODE_ENVIRONMENT.filter((name) => process.env[name] !== undefined);
+  // `env` reads a leading argument that contains `=` as an assignment, not as the command to run.
+  const env = invocation.command.includes("=") ? undefined : SYSTEM_ENV.find(isExecutableFile);
+  if (env === undefined) {
+    if (present.length === 0) return invocation;
+    noticeOnce(
+      notify,
+      `env:unremovable:${invocation.label}`,
+      `pi-kcp: ${present.join(" and ")} cannot be removed from the environment of ${invocation.label} (no env program for this command); it is not used. Unset ${present.join(" and ")} to use it.`,
+    );
+    return undefined;
+  }
+  if (process.env.NODE_OPTIONS) noticeOnce(notify, "env:node-options", "pi-kcp: NODE_OPTIONS is set and is not passed to kcp-agent.");
+  return {
+    command: env,
+    args: [...NODE_ENVIRONMENT.flatMap((name) => ["-u", name]), invocation.command, ...invocation.args],
+    label: invocation.label,
+  };
+}
 
 export async function findAgentInvocation(
   pi: ExtensionAPI,
@@ -752,11 +811,37 @@ export async function findAgentInvocation(
   config: KcpConfig,
   options: FindAgentOptions = {},
 ): Promise<AgentInvocation | undefined> {
-  const found = await locateAgentInvocation(pi, cwd, config, options);
-  if (found?.command !== "node") return found;
-  // A `.js` agent runs under `node`; pin that to an absolute path outside the project instead of a PATH lookup.
-  const node = resolveNodeCommand(cwd);
-  return node ? { ...found, command: node } : undefined;
+  const located = await locateAgentInvocation(pi, cwd, config, options);
+  if (!located) return undefined;
+  let { invocation } = located;
+  const underNode = invocation.command === "node";
+  if (underNode) {
+    // A `.js` agent runs under `node`; pin that to an absolute path outside the project instead of a PATH lookup.
+    const node = resolveNodeCommand(cwd);
+    if (!node) return undefined;
+    invocation = { ...invocation, command: node };
+  }
+  // A `.js` agent always, and any agent the user has pinned, starts without NODE_OPTIONS and NODE_PATH.
+  if (!underNode && !located.pinned) return invocation;
+  return withoutNodeEnvironment(invocation, noticeSink(options));
+}
+
+interface LocatedAgent {
+  invocation: AgentInvocation;
+  /** The candidate's path as it was found (before `node` is put in front of a `.js` file). */
+  path: string;
+  /** A file or tree pin is set, and this candidate matched it. */
+  pinned: boolean;
+}
+
+/** The candidate `findAgentInvocation` would choose, as a path. With `ignorePins`, the one it would choose unpinned. */
+export async function findAgentPath(
+  pi: ExtensionAPI,
+  cwd: string,
+  config: KcpConfig,
+  options: FindAgentOptions = {},
+): Promise<string | undefined> {
+  return (await locateAgentInvocation(pi, cwd, config, options))?.path;
 }
 
 async function locateAgentInvocation(
@@ -764,8 +849,8 @@ async function locateAgentInvocation(
   cwd: string,
   config: KcpConfig,
   options: FindAgentOptions,
-): Promise<AgentInvocation | undefined> {
-  const notify = options.notify ?? trustNoticeSink ?? ((message: string) => console.warn(message));
+): Promise<LocatedAgent | undefined> {
+  const notify = noticeSink(options);
   const user = readUserAgentConfig();
   const trusted = isLocalAgentTrusted(cwd, user);
 
@@ -782,23 +867,19 @@ async function locateAgentInvocation(
       `pi-kcp: skipped untrusted repo-local kcp-agent (${fresh.join(", ")}). kcp-agent makes the governance decisions, so a repository must not choose it. ${TRUST_HINT}`,
     );
   };
-  // The user's pin of the agent file, from the user's own configuration or environment (never from the repository):
-  // the file is hashed where it is used, each time, so an edit that keeps its size and time cannot slip through.
-  const pin = (process.env.KCP_AGENT_SHA256 ?? user.agentSha256)?.trim().toLowerCase();
-  const acceptByPin = (path: string): boolean => {
-    if (pin === undefined) return true;
-    const once = (key: string, message: string) => {
-      if (announcedUntrusted.has(key)) return;
-      announcedUntrusted.add(key);
-      notify(message);
-    };
-    if (!/^[0-9a-f]{64}$/.test(pin)) {
+  // The user's pins, from the user's own configuration or environment (never from the repository). Everything is
+  // hashed where it is used, each time, so an edit that keeps a file's size and time cannot slip through.
+  const pins = options.ignorePins ? {} : readAgentPins(user);
+  const pinned = pins.file !== undefined || pins.tree !== undefined;
+  const once = (key: string, message: string) => noticeOnce(notify, key, message);
+  const acceptByFilePin = (path: string, pin: string): boolean => {
+    if (!SHA256_HEX.test(pin)) {
       once("pin:invalid", "pi-kcp: agentSha256 (or KCP_AGENT_SHA256) is not a sha-256, 64 hexadecimal digits; no kcp-agent is used until it is fixed.");
       return false;
     }
     let actual: string;
     try {
-      actual = createHash("sha256").update(readFileSync(path)).digest("hex");
+      actual = fileSha256(path);
     } catch (error) {
       once(`pin:unreadable:${path}`, `pi-kcp: could not read ${path} to check its sha-256 (${error instanceof Error ? error.message : String(error)}); it is not used.`);
       return false;
@@ -806,10 +887,37 @@ async function locateAgentInvocation(
     if (actual === pin) return true;
     once(
       `pin:${path}:${actual}`,
-      `pi-kcp: the kcp-agent at ${path} has sha-256 ${actual}, not the ${pin} you pinned; it is not used. The pin covers this file only, not what it loads. Update agentSha256 (or KCP_AGENT_SHA256) if you changed the agent on purpose.`,
+      `pi-kcp: the kcp-agent at ${path} has sha-256 ${actual}, not the ${pin} you pinned; it is not used. The pin covers this file only; set agentTreeSha256 to cover the package and its dependencies (/kcp agent digest). Update agentSha256 (or KCP_AGENT_SHA256) if you changed the agent on purpose.`,
     );
     return false;
   };
+  const acceptByTreePin = (path: string, pin: string): boolean => {
+    if (!SHA256_HEX.test(pin)) {
+      once("treepin:invalid", "pi-kcp: agentTreeSha256 (or KCP_AGENT_TREE_SHA256) is not a sha-256, 64 hexadecimal digits; no kcp-agent is used until it is fixed.");
+      return false;
+    }
+    let tree: ReturnType<typeof agentTreeDigest>;
+    try {
+      tree = agentTreeDigest(path);
+    } catch (error) {
+      if (error instanceof TreeDigestNotApplicableError) {
+        const what = error.kind === "no-package" ? "is a single file with no package.json above it" : "is not a .js file in a package";
+        once(`treepin:not-applicable:${path}`, `pi-kcp: agentTreeSha256 is set, but ${path} ${what}; a tree pin cannot cover it and it is not used. Pin it with agentSha256 instead.`);
+      } else {
+        once(`treepin:unreadable:${path}`, `pi-kcp: could not compute the tree digest for ${path} (${error instanceof Error ? error.message : String(error)}); it is not used.`);
+      }
+      return false;
+    }
+    if (tree.digest === pin) return true;
+    once(
+      `treepin:${path}:${tree.digest}`,
+      `pi-kcp: the kcp-agent package at ${tree.root} and its dependencies (${tree.files} files in ${tree.packages} packages) have tree digest ${tree.digest}, not the ${pin} you pinned; it is not used. If you installed or upgraded kcp-agent or one of its dependencies on purpose, run /kcp agent digest and set agentTreeSha256 (or KCP_AGENT_TREE_SHA256) to the value it prints.`,
+    );
+    return false;
+  };
+  // Both pins, when both are set, must match: the file pin first, then the tree pin.
+  const acceptByPin = (path: string): boolean =>
+    (pins.file === undefined || acceptByFilePin(path, pins.file)) && (pins.tree === undefined || acceptByTreePin(path, pins.tree));
   const guard: PathGuard = { cwd, trusted, announce, accept: acceptByPin };
 
   if (!trusted) {
@@ -831,21 +939,60 @@ async function locateAgentInvocation(
 
   for (const candidate of candidates) {
     if (!candidate.includes("/") && !/\.(?:cjs|mjs|js)$/.test(candidate)) {
-      const invocation = await commandInvocation(pi, candidate, guard);
-      if (invocation) return invocation;
+      const hit = await commandPath(pi, candidate, guard);
+      if (hit) return { invocation: agentInvocationForPath(hit), path: hit, pinned };
       continue;
     }
     try {
       await access(candidate, constants.R_OK);
       if (!acceptByPin(candidate)) continue;
-      return agentInvocationForPath(candidate);
+      return { invocation: agentInvocationForPath(candidate), path: candidate, pinned };
     } catch {
       // Try the next configured or known installation location.
     }
   }
 
   // PATH fallback: a hit inside the project root goes through the same trust gate as the repo-local candidates (#90, #91).
-  return commandInvocation(pi, "kcp-agent", guard);
+  const hit = await commandPath(pi, "kcp-agent", guard);
+  return hit ? { invocation: agentInvocationForPath(hit), path: hit, pinned } : undefined;
+}
+
+/**
+ * What `/kcp agent digest` prints for the agent at `path`: its file sha-256 and tree digest, each compared with the
+ * user's pin when one is set. It only reports; pi-kcp never writes a pin.
+ */
+export function agentDigestReport(path: string, pins: { file?: string; tree?: string } = readAgentPins()): string {
+  const compare = (actual: string, pin: string | undefined) =>
+    pin === undefined ? "" : pin === actual ? "   (matches your pin)" : "   (differs from your pin)";
+  const reason = (error: unknown) => (error instanceof Error ? error.message : String(error));
+  const lines: string[] = [];
+  let tree: ReturnType<typeof agentTreeDigest> | undefined;
+  let treeLine: string;
+  try {
+    tree = agentTreeDigest(path);
+    treeLine = `agentTreeSha256: ${tree.digest}${compare(tree.digest, pins.tree)}`;
+  } catch (error) {
+    treeLine =
+      error instanceof TreeDigestNotApplicableError
+        ? `agentTreeSha256: does not apply (${reason(error)}); pin the file with agentSha256`
+        : `agentTreeSha256: could not be computed (${reason(error)})`;
+  }
+  lines.push(`${tree?.packageLabel ?? "kcp-agent"} at ${path}`);
+  try {
+    const file = fileSha256(path);
+    lines.push(`agentSha256:     ${file}${compare(file, pins.file)}`);
+  } catch (error) {
+    lines.push(`agentSha256:     could not be computed (${reason(error)})`);
+  }
+  lines.push(treeLine);
+  if (tree) {
+    const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+    lines.push(
+      `  ${count(tree.files, "file")}, ${count(tree.symlinks, "symlink")}, ${tree.bytes} bytes in ${count(tree.packages, "package")}; hashed from ${tree.root}: ${tree.roots.join(" ")}`,
+    );
+  }
+  lines.push("These values describe what is on disk now. Pin them in ~/.pi/kcp.json only if you trust this install.");
+  return lines.join("\n");
 }
 
 export function agentNotFoundMessage(config: KcpConfig): string {
@@ -918,13 +1065,36 @@ async function runPlan(
   return normalizePlanJson(output);
 }
 
+/** Why a `full`-mode turn has no planner trace, in words the user can act on. */
+export const PLANNER_NOT_FOUND_REASON =
+  "the planner did not run: no kcp-agent was found, so no skill was checked against the planner's gates this turn. Install kcp-agent or set agentCli in ~/.pi/kcp.json (or KCP_AGENT_CLI), or choose `tool` mode (/kcp govern tool) for the tool boundary without the planner";
+export const PLANNER_NO_TRACE_REASON =
+  "the planner did not gate skills: the installed kcp-agent does not support `plan --trace`, so no skill was checked against the planner's gates this turn. Upgrade kcp-agent, or choose `tool` mode (/kcp govern tool) for the tool boundary without the planner";
+
+/** Why the plan stage of a run without prompt text did not gate. */
+export const NO_PROMPT_TEXT_REASON = "this run has no prompt text";
+
+/**
+ * The text of the custom message that starts a run (Pi >= 1.2.0,
+ * `before_agent_start` with `messageType: "custom"`), when it is a non-empty string.
+ * Structured content (text and image parts) and blank text give `undefined`.
+ */
+function customMessageText(message: BeforeAgentStartCustomEvent["message"]): string | undefined {
+  const content: unknown = message?.content;
+  return typeof content === "string" && content.trim().length > 0 ? content : undefined;
+}
+
+/** The trace, or the reason there is none. */
+type SkillTraceResult = { readonly trace: string } | { readonly unavailable: string };
+
 /**
  * Ask the planner to adjudicate every declared unit against its gates (#28).
  *
- * Returns `undefined` when the trace simply isn't available — no kcp-agent, or a build
- * that predates `--trace`. That is "not gated", not "gate broken": an agent that isn't
- * installed must not turn every turn into a governance failure. A *present* agent that
- * fails is a real error and is allowed to throw.
+ * Reports `unavailable` when there is no trace to read — no kcp-agent, or a build that
+ * predates `--trace`. Neither is a broken gate, so neither throws; but in both no skill was
+ * adjudicated, and `full` mode promises that one is, so the plan stage records the turn as
+ * not gated and the turn reads ungoverned (see `planNotGated` in runtime.ts). A *present*
+ * agent that fails is a real error and is allowed to throw.
  */
 async function runSkillTrace(
   pi: ExtensionAPI,
@@ -932,24 +1102,26 @@ async function runSkillTrace(
   intent: string,
   config: KcpConfig,
   correlationId?: string,
-): Promise<string | undefined> {
+): Promise<SkillTraceResult> {
   const invocation = await findAgentInvocation(pi, cwd, config);
-  if (!invocation) return undefined;
+  if (!invocation) return { unavailable: PLANNER_NOT_FOUND_REASON };
 
   const supported = await supportsFlag(
     () => pi.exec(invocation.command, [...invocation.args, "plan", "--help"], { timeout: 10_000 }),
     "--trace",
     `${invocation.command} ${invocation.args.join(" ")}`,
   );
-  if (!supported) return undefined;
+  if (!supported) return { unavailable: PLANNER_NO_TRACE_REASON };
 
-  return runKcpAgent(
-    pi,
-    cwd,
-    ["plan", intent, "--manifest", resolve(cwd, config.manifest), "--trace", "--json"],
-    config,
-    correlationId,
-  );
+  return {
+    trace: await runKcpAgent(
+      pi,
+      cwd,
+      ["plan", intent, "--manifest", resolve(cwd, config.manifest), "--trace", "--json"],
+      config,
+      correlationId,
+    ),
+  };
 }
 
 async function runValidate(pi: ExtensionAPI, cwd: string, config: KcpConfig): Promise<string> {
@@ -1255,6 +1427,17 @@ export default function register(pi: ExtensionAPI, options: RegisterOptions = {}
         return;
       }
 
+      if (subcommand === "agent") {
+        if (rest[0] !== "digest" || rest.length > 1) {
+          show(ctx, "Usage: /kcp agent digest", "warning");
+          return;
+        }
+        // The candidate that would be chosen with the pins ignored: after an upgrade the pinned lookup finds nothing.
+        const path = await findAgentPath(pi, ctx.cwd, config, { ignorePins: true });
+        show(ctx, path ? agentDigestReport(path) : agentNotFoundMessage(config), path ? "info" : "warning");
+        return;
+      }
+
       if (subcommand === "health") {
         const memory = await fetchJson(`${config.memoryUrl.replace(/\/$/, "")}/health`, config.timeoutMs)
           .then(() => "ok")
@@ -1337,7 +1520,15 @@ export default function register(pi: ExtensionAPI, options: RegisterOptions = {}
     // Unconditional, like `agent_start`/`agent_settled` (#71 early-failure leak): marks the
     // latest observed input as one Pi has actually committed to running, regardless of
     // governance mode. First, so a later throw (e.g. from the config read) cannot skip it.
-    loop.onBeforeAgentStart();
+    //
+    // From Pi 1.2.0 this event marks every run start and says which kind it is:
+    // `messageType: "user"` for a prompt, `"custom"` for a run started by
+    // `pi.sendMessage(..., { triggerTurn: true })`. A custom run has no input of its own, so
+    // it confirms nothing and starts with no skill in force. An older Pi sends no
+    // `messageType` and fires this for prompts only, which is the `else` branch.
+    const customRun = event.messageType === "custom";
+    if (customRun) loop.onInputlessRunStart();
+    else loop.onBeforeAgentStart();
     const { mode: resolvedMode, config } = await resolveTurnMode(ctx.cwd, governOverride, () => pinnedConfig(ctx));
     // Seed the shared turn state even when the plan stage will not run: this fires BEFORE
     // the first `turn_start` of a session (ref #69), so `mode`/`posture`/the built-in
@@ -1346,9 +1537,15 @@ export default function register(pi: ExtensionAPI, options: RegisterOptions = {}
     if (resolvedMode !== "full") return undefined;
     loop.openRoundFromBeforeAgentStart(resolvedMode);
 
+    // What the planner is asked about. A prompt run has its prompt. A custom run has no
+    // prompt; its message text stands in when it is a non-empty string, and otherwise there
+    // is no intent to plan against (none is made up).
+    const intent = event.messageType === "custom" ? customMessageText(event.message) : event.prompt;
+
     await loop.stage("plan", async () => {
       const detail: Record<string, unknown> = {
-        promptBytes: Buffer.byteLength(event.prompt, "utf8"),
+        ...(customRun ? { messageType: "custom" } : {}),
+        ...(intent !== undefined ? { promptBytes: Buffer.byteLength(intent, "utf8") } : {}),
         systemPromptBytes: Buffer.byteLength(event.systemPrompt, "utf8"),
         systemPromptDigest: digest(event.systemPrompt),
         ...(loop.currentSkill() ? { skill: loop.currentSkill()?.skillName } : {}),
@@ -1357,12 +1554,19 @@ export default function register(pi: ExtensionAPI, options: RegisterOptions = {}
       // Procedural governance (#28): adjudicate declared units against the planner's gates
       // now, so skill selection later in the turn has a verdict to consult — and so a skill
       // already forced at `input` can still be revoked before it shapes anything.
-      const trace = await runSkillTrace(pi, ctx.cwd, event.prompt, config, loop.currentCorrelationId());
-      if (trace === undefined) {
-        return { detail: { ...detail, gated: false } };
+      if (intent === undefined) {
+        // Nothing to plan against, so no skill admission: `skipped`, which a `full`-mode
+        // turn reads as ungoverned (runtime.ts `planNotGated`).
+        return { status: "skipped", reason: NO_PROMPT_TEXT_REASON, detail: { ...detail, gated: false } };
+      }
+      const result = await runSkillTrace(pi, ctx.cwd, intent, config, loop.currentCorrelationId());
+      if ("unavailable" in result) {
+        // No trace, so no skill admission: `skipped`, with the cause, which a `full`-mode
+        // turn reads as ungoverned (runtime.ts `planNotGated`).
+        return { status: "skipped", reason: result.unavailable, detail: { ...detail, gated: false } };
       }
 
-      const units = parseTrace(trace);
+      const units = parseTrace(result.trace);
       const revoked = loop.setTracedUnits(units);
       return {
         detail: {
