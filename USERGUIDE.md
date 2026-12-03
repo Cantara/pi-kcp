@@ -241,10 +241,19 @@ automatic behavior and is reported by `/kcp health`.
   A turn is judged against what its mode promised. `"tool"` mode is never reported as
   ungoverned for stages it never claimed to run.
 - `gateFailurePosture` — what the runtime does when **its own gate breaks**, i.e. a
-  stage errored and it can no longer establish what is authorized.
+  stage errored, or a tool call ran with an input other than the one that was approved,
+  and it can no longer establish what is authorized.
   - `"announce"` (default) — report the lapse prominently and keep the host usable.
-  - `"block"` — fail closed: refuse tool calls for the rest of the turn. Use it where a
-    turn that cannot be governed must not act.
+  - `"block"` — fail closed: refuse tool calls for the rest of the prompt. Use it where a
+    prompt that cannot be governed must not act. From the failure on, every tool call of
+    that prompt is refused, in every later round too (Pi starts a new round after each
+    tool call); calls made before the failure are not affected, and a steer or follow-up
+    sent while the run is under way belongs to the same prompt. The next prompt starts
+    clean. A refused call has no effect: it selects no skill and settles no purchase.
+    This holds in every `governance` mode; the modes differ only in which stages there
+    are to fail (`"full"`: all of them, the planner included; `"tool"`: the conformance
+    check and the executed-input check; `"off"`: the conformance check, which still runs
+    on every tool call).
 - `agentCli` — explicit kcp-agent CLI path or command. Discovery also checks
   `KCP_AGENT_CLI`, known Homebrew/npm install locations, and `kcp-agent` on `PATH`.
 
@@ -414,6 +423,12 @@ Two deliberate non-refusals:
 - **A missing trace means "not gated", not "gate broken".** If kcp-agent is absent or
   predates `--trace`, the stage records `gated: false` and the turn proceeds. An absent tool
   must not turn every turn into a governance failure.
+
+Output that is not a trace is a different case. If kcp-agent is present and answers
+`plan --trace --json` with something that cannot be read as a trace (not a JSON object, no
+`units` array, or a unit entry that cannot be read), the plan stage is recorded `errored`
+with the cause, the turn is reported ungoverned, and `gateFailurePosture` applies. No verdict
+is taken from such output. A trace with `units: []` is readable and stays gated.
 
 A skill forced with `/skill:<name>` is selected before the plan stage runs, so its verdict
 arrives after the selection — and revokes it if the gates refuse.

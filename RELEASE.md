@@ -1,5 +1,62 @@
 # Release notes
 
+## 0.17.0 — a gate failure holds for the whole prompt, unreadable planner output no longer admits skills, and healthy prompts are no longer called ungoverned — 2026-12-03
+
+**Upgrade notes (behaviour changes)**
+
+- **`gateFailurePosture: "block"` now refuses tool calls for the rest of the prompt.** Before, the refusal lasted one
+  round: Pi starts a new round after every tool call, so after a stage had errored (for example the plan stage in
+  `governance: "full"` when the planner failed) the first round's calls were refused and the next round's were allowed
+  again. Now every tool call from the failure to the end of that prompt is refused, in every round; calls made before the
+  failure are not affected, a steer or follow-up sent while the run is under way is the same prompt, and the next prompt
+  (or a run started by a custom message) starts clean. With it: a tool call that ran with an input other than the one that
+  was approved (`violated`) now counts as a gate failure too, a call refused this way has no effect (before, a refused
+  `SKILL.md` read still selected the skill and a refused purchase was still settled), and it is recorded `blocked` at the
+  approve stage. The reason reads "governance could not be established for this prompt (...)" and names the stage. Who is
+  affected: only those who set `"block"`; the default, `"announce"`, never refuses. The rule is the same in `"full"`,
+  `"tool"` and `"off"`. What to do: if fail-closed is what you want, nothing. Expect a prompt whose gate breaks to stop
+  acting until you send the next prompt; fix the cause the refusal names and prompt again, or use `"announce"`.
+- **Planner output that cannot be read as a trace now errors the plan stage.** In `governance: "full"`, output of
+  `kcp-agent plan --trace --json` that is empty, not JSON, not a JSON object, without a `units` array, or with a unit
+  entry that is not an object with a string `id`, a string `path` and a `gates` array of `{ gate: string, passed:
+  boolean }`, used to be read as a trace with no units: the plan stage was recorded `ok`, `gated: true, units: 0`, and
+  every skill was admitted as if checked. It is now recorded `errored` ("the planner's output could not be read as a
+  trace: <cause>"), the turn reads ungoverned, and `gateFailurePosture` applies. A skill in force then has the same
+  standing as on a prompt whose planner did not run: neither refused nor recorded as passed. A trace with `units: []` is
+  readable and unchanged. Who is affected: a kcp-agent that prints anything but one JSON trace on stdout for
+  `plan --trace --json` (a wrapper that writes a banner or warning first, or another trace shape). kcp-agent 0.22.1 and
+  0.28.0 are not affected. Callers of `parseTrace` now get `TraceUnreadableError` where they got `[]`. What to do: check
+  that stdout of `kcp-agent plan "x" --trace --json --manifest knowledge.yaml` is the JSON and nothing else, or choose
+  `"tool"` mode (`/kcp govern tool`).
+
+**Fixed**
+
+- A healthy `full`-mode prompt is no longer announced as ungoverned for "synthesize, ground". Pi fires `agent_end`, where
+  those two stages are recorded, after the first round's `turn_end`, and the round was judged for them at `turn_end`. A
+  stage is now judged when it can no longer arrive: a round's own stages (and `plan`) when the round closes;
+  `synthesize` and `ground` at `agent_end`. A prompt in which one of them breaks or never reports is still announced,
+  once, with the same reason; a run whose `agent_end` never comes is reported when the prompt ends or the next prompt
+  begins. `/kcp evidence` during a prompt shows the first round as `PENDING` for the stages not recorded yet.
+- A run started by a custom message (Pi 1.2.0 and later) in `full` mode kept its planner verdicts only until `agent_start`,
+  which then cleared them: a skill the planner had refused was admitted as "no planner trace". Its verdicts now stay.
+- The Pi floor is declared in `package.json` as an optional peer range (`>=0.87.0`); a consumer install does not install
+  Pi for it.
+
+**Not covered**
+
+- The `node` binary that runs the agent, and a change made between hashing and running the agent: someone who can write
+  those files with your permissions and times it is not caught. A pinned agent that is not run by `node` is covered for
+  its one file only.
+- A skill with no planner verdict (the planner did not run, or its output was unreadable) stays in force, unchecked; under
+  `requireActiveSkill` it still unlocks the actions in its declared scope.
+- A turn is announced at most once: a first round announced for something else is not announced again if `synthesize` or
+  `ground` then fail to report; `/kcp evidence` shows them. A run that Pi restarts after a provider error begins again
+  without `before_agent_start` and is still announced for "plan, synthesize, ground".
+- `onTurnRecorded`, and so the signed ledger and `pi-kcp persona-turn`, still receive a first round's record as it stands
+  at `turn_end`, without `synthesize` and `ground`. From the code, `persona-turn` would still report a `full`-mode turn on
+  a real Pi as not governed for those two stages; this has not been run end to end with the wrapper.
+- A `.git` that exists before the first lookup still counts as the project root.
+
 ## 0.16.0 — the pin covers what the agent loads, and a run with no planner is no longer called governed — 2026-12-03
 
 **Upgrade notes (behaviour changes)**

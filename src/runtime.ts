@@ -52,6 +52,13 @@ export type GovernanceMode = "full" | "tool" | "off";
 export const PROMPT_STAGES: readonly Stage[] = ["plan", "synthesize", "ground"];
 
 /**
+ * The prompt stages recorded when the run ends (`agent_end`). Pi fires `agent_end` after the `turn_end` of every round, so when the prompt's first round closes
+ * these have not been recorded yet and may still arrive. A stage is judged when it can no longer arrive: these at `agent_end`, or when the prompt ends if
+ * `agent_end` never came (see {@link GovernedLoop.closePromptStages}); every other stage when its round closes.
+ */
+export const PROMPT_END_STAGES: readonly Stage[] = ["synthesize", "ground"];
+
+/**
  * The stages a given mode is accountable for. A `continuation` round (a later round of a prompt whose first round already closed: the model's follow-up after a tool
  * call, blocked or allowed) owes only the stages that belong to a round; the per-prompt stages are judged on the first round, where they are recorded. Without this a
  * prompt with two rounds could never read governed: its second round was always "missing plan, synthesize, ground".
@@ -66,7 +73,9 @@ export function expectedStagesFor(mode: GovernanceMode, continuation = false): r
  * What the runtime does when its own gate breaks.
  *
  * `announce` keeps the host usable and reports that the guarantee lapsed. `block` fails
- * closed — if the runtime cannot establish what is authorized, it authorizes nothing.
+ * closed — if the runtime cannot establish what is authorized, it authorizes nothing: from
+ * the first stage that errored, or approval that was not honoured, every later tool call of
+ * that PROMPT is refused, across rounds, until the next prompt.
  * Refusal is a returned value either way: Pi swallows thrown exceptions, so throwing
  * would be indistinguishable from not refusing at all.
  */
@@ -233,6 +242,16 @@ export function isGoverned(record: TurnRecord): boolean {
   );
 }
 
+/**
+ * The record as it can be judged while `pending` stages may still arrive: those stages are not owed yet, so their absence is not a finding. With nothing pending
+ * it is the record itself. For a reader that looks before the prompt's run has ended; {@link isGoverned} and {@link ungovernedReason} on the record itself keep
+ * judging it against everything it owes.
+ */
+export function withoutPending(record: TurnRecord, pending: readonly Stage[]): TurnRecord {
+  if (pending.length === 0) return record;
+  return { ...record, expectedStages: record.expectedStages.filter((stage) => !pending.includes(stage)) };
+}
+
 /** Why a turn was not governed, for the liveness assertion. `undefined` when it was. */
 export function ungovernedReason(record: TurnRecord): string | undefined {
   // A violation outranks a gap: the gate ran, decided, and was overridden anyway. That is
@@ -244,8 +263,7 @@ export function ungovernedReason(record: TurnRecord): string | undefined {
   if (errored.length > 0) return `stage gate errored: ${errored.join(", ")}`;
 
   // A plan stage that did not gate is a settled fact about the turn, and the one the user
-  // can act on; a missing stage may still arrive late (synthesize/ground at `agent_end`).
-  // When both hold, both are reported, the settled one first.
+  // can act on. When a stage is missing as well, both are reported, the settled one first.
   const reasons: string[] = [];
   const notGated = planNotGated(record);
   if (notGated) reasons.push(`plan stage did not gate: ${notGated.reason ?? "the planner produced no trace, so no skill was checked against its gates"}`);

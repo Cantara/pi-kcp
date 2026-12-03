@@ -68,6 +68,9 @@ async function fixture(config: Partial<KcpConfig>): Promise<string> {
 // a second notification for the same turn would double-sign it). So these tests assert
 // against `loop.recentTurns()` (what `/kcp evidence` actually reads, fresh, every call) —
 // not against the hook's necessarily-first-look snapshot, which a late patch never reaches.
+// `onUngoverned` is different: it judges synthesize/ground once they can no longer arrive
+// (tests/prompt-stage-judgement.test.ts), so a round that closes before agent_end is not
+// announced for them.
 function wire(cwd: string) {
   const ungoverned: Array<[TurnRecord, string]> = [];
   const loop = new GovernedLoop({
@@ -104,19 +107,17 @@ describe("real Pi 0.80.6 event order — before_agent_start before turn_start, a
     await pi.fire("context", { messages: [{ role: "user" }] }, onDir);
     await pi.fire("turn_end", { turnIndex: 0, message: { role: "assistant" }, toolResults: [] }, onDir);
 
-    // finishTurn (inside turn_end) fires onUngoverned synchronously, honestly, with whatever
-    // is known at THAT instant — synthesize/ground haven't arrived yet, so it correctly says
-    // so. This is not a bug this fix claims to close (see finishTurn's own doc): the hook is
-    // a one-time, at-close signal, not re-fired by a later patch — real consumers that DO
-    // re-fire on every notification (wrapper-cli.ts's signing ledger) would double-sign a
-    // turn if this hook fired twice for it.
-    expect(ungoverned).toHaveLength(1);
-    expect(ungoverned[0]![1]).toBe("stage never reached the ledger: synthesize, ground");
+    // The round has closed, and synthesize/ground are recorded at agent_end, which has not come yet. They can still arrive, so the turn is not announced
+    // for them: nothing is wrong with what the round itself owed.
+    expect(ungoverned).toEqual([]);
+    expect(loop.pendingStages(loop.recentTurns()[0]!)).toEqual(["synthesize", "ground"]);
 
     // agent_end arrives late, after turn_end already closed and pushed the record — and
-    // completes it. A FRESH read (what `/kcp evidence` actually does) now sees the whole
-    // picture, even though the one-time hook notification above didn't and never will.
+    // completes it. Both stages reported, so there is still nothing to announce, and a fresh
+    // read (what `/kcp evidence` does) sees the whole picture.
     await pi.fire("agent_end", { messages: [{ role: "user" }, { role: "assistant" }] }, onDir);
+    expect(ungoverned).toEqual([]);
+    expect(loop.pendingStages(loop.recentTurns()[0]!)).toEqual([]);
     expect(ungovernedReason(loop.recentTurns()[0]!)).toBeUndefined();
   });
 

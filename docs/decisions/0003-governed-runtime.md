@@ -79,7 +79,11 @@ planning is affordable; caching is for determinism, not speed.
 
    `gateFailurePosture` decides what happens when the runtime's own gate breaks:
    `"announce"` (default) reports the lapse and keeps the host usable; `"block"` fails
-   closed at `tool_call`, the only refusal Pi honours. `/kcp govern <on|off|status>` is the
+   closed at `tool_call`, the only refusal Pi honours. A gate failure is a fact about the
+   prompt it happened in: under `"block"` every later tool call of that prompt is refused,
+   across rounds (Pi starts a new round after each tool call), and the state clears where
+   the prompt's other state clears — a new input, a custom-message run start, the prompt's
+   end. `/kcp govern <on|off|status>` is the
    in-session switch, and turning governance *off* is announced — disabling a guarantee is
    a governance decision, not a preference.
 3. **Evidence integrity.** *(done)* Record what was *actually* sent — post-injection
@@ -154,6 +158,19 @@ operation is not a warning — it trains people to ignore the real one.
 reason: "no tool call this turn", or "tool call did not execute" when a call was approved
 but blocked. Both are decisions. The liveness warning is now reserved for turns where the
 cycle genuinely did not run.
+
+### A stage is judged when it can no longer arrive
+
+The same defect, from the other end: Pi fires `agent_end`, where `synthesize` and `ground` are recorded, after the
+`turn_end` of every round. Judging a prompt's first round for them at `turn_end` announced every `full`-mode prompt as
+ungoverned ("stage never reached the ledger: synthesize, ground"), healthy ones included.
+
+A round's own stages (`load`, `assess`, `approve`, `act`) and `plan` are judged when the round closes. `synthesize`
+and `ground` are judged at `agent_end`, or when the prompt ends (`agent_settled`, or the next prompt beginning) if
+`agent_end` never came. Until then they are pending: not reported as missing, and the round is not shown as governed
+(`/kcp evidence` says `PENDING`). A turn record is announced at most once, so a first round announced at `turn_end`
+for something else is not announced a second time. `isGoverned` and `ungovernedReason` of a record are unchanged: they
+judge the record against everything it owes, which is the right reading once the prompt has ended.
 
 ## Consequences
 

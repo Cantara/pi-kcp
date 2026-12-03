@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExecResult, SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 
-import register, { type KcpConfig } from "../src/index.js";
+import register, { passThroughChecker, type KcpConfig } from "../src/index.js";
 import { GovernedLoop } from "../src/governed-loop.js";
 import { plannerExec } from "./fixtures/planner-stub.js";
 
@@ -108,14 +108,33 @@ describe("an ungoverned turn reaches the user by default", () => {
     expect(pi.sent.filter((m) => (m.content ?? "").includes("ungoverned"))).toEqual([]);
   });
 
-  it("stays quiet when the governed cycle is off", async () => {
+  it("stays quiet when the governed cycle is off, and records nothing", async () => {
+    // A repository's "off" applies only to a trusted project, so the project is trusted here. Quiet alone would not
+    // prove the mode: `tool` mode also says nothing about a turn that used no tool, so what separates the two is that
+    // `off` runs no cycle and keeps no records, and `tool` records the turn.
+    const saved = process.env.KCP_TRUST_LOCAL_AGENT;
+    process.env.KCP_TRUST_LOCAL_AGENT = "1";
     const off = await fixture({ enabled: true, governance: "off" });
-    const pi = new FakePi();
-    register(pi.asApi());
-    await cutShortTurn(pi, off);
+    const tool = await fixture({ enabled: true, governance: "tool" });
+    try {
+      const offLoop = new GovernedLoop({ checker: passThroughChecker });
+      const offPi = new FakePi();
+      register(offPi.asApi(), { loop: offLoop });
+      await cutShortTurn(offPi, off);
+      expect(offPi.sent.filter((m) => (m.content ?? "").includes("ungoverned"))).toEqual([]);
+      expect(offLoop.recentTurns()).toEqual([]);
 
-    expect(pi.sent.filter((m) => (m.content ?? "").includes("ungoverned"))).toEqual([]);
-    await rm(off, { recursive: true, force: true });
+      const toolLoop = new GovernedLoop({ checker: passThroughChecker });
+      const toolPi = new FakePi();
+      register(toolPi.asApi(), { loop: toolLoop });
+      await cutShortTurn(toolPi, tool);
+      expect(toolLoop.recentTurns().length).toBe(1); // control: the same turn in `tool` mode is recorded
+    } finally {
+      if (saved === undefined) delete process.env.KCP_TRUST_LOCAL_AGENT;
+      else process.env.KCP_TRUST_LOCAL_AGENT = saved;
+      await rm(off, { recursive: true, force: true });
+      await rm(tool, { recursive: true, force: true });
+    }
   });
 });
 
@@ -126,7 +145,7 @@ describe("gate-failure posture", () => {
     },
   };
 
-  it("gateHealthy() turns false once a stage has errored this turn", async () => {
+  it("gateHealthy() turns false once a stage has errored", async () => {
     const loop = new GovernedLoop();
     loop.beginTurn(1);
     expect(loop.gateHealthy()).toBe(true);
@@ -137,13 +156,19 @@ describe("gate-failure posture", () => {
     expect(loop.gateHealthy()).toBe(false);
   });
 
-  it("resets on the next turn", async () => {
+  // A gate failure belongs to the prompt it happened in: a new round of the same prompt does
+  // not clear it, the next prompt does. (tests/block-posture-prompt.test.ts has the full rule.)
+  it("holds across the rounds of the prompt and resets at the next prompt", async () => {
     const loop = new GovernedLoop();
     loop.beginTurn(1);
     await loop.stage("plan", async () => {
       throw new Error("planner down");
     });
     loop.beginTurn(2);
+    expect(loop.gateHealthy()).toBe(false);
+
+    loop.observeInput("next prompt");
+    loop.beginTurn(1);
     expect(loop.gateHealthy()).toBe(true);
   });
 
@@ -181,7 +206,7 @@ describe("gate-failure posture", () => {
     expect(first).toMatchObject({ block: true });
     expect(first.reason).toMatch(/could not be established|unreachable/i);
 
-    // The gate stays broken for the rest of the turn.
+    // The gate stays broken for the rest of the prompt.
     const second = await pi.fire("tool_call", { toolCallId: "t2", toolName: "read", input: {} }, dir);
     expect(second).toMatchObject({ block: true });
   });

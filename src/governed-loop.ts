@@ -19,15 +19,18 @@ import { type ConformanceChecker, type ConformanceContext, type ObservedAction, 
 import type { ProhibitedAttempt } from "./deny.js";
 import { childContext, mintTraceparent, type TurnContext } from "./correlation.js";
 import {
-  erroredStages,
   expectedStagesFor,
   type GovernanceMode,
+  missingStages,
+  PROMPT_END_STAGES,
   runStageBody,
   type Stage,
+  type StageDecision,
   type StageOutcome,
   TurnLedger,
   type TurnRecord,
   ungovernedReason,
+  withoutPending,
 } from "./runtime.js";
 import { digest } from "./evidence.js";
 import { admitSkill, findTracedUnit, type SkillAdmission, type TracedUnit } from "./skill-gate.js";
@@ -130,12 +133,16 @@ export interface GovernedLoopHooks {
    * path. `event` is the `purchase_settled` audit event carrying the signed receipt (#139).
    */
   onSettled?: (action: ObservedAction, event: AuditEvent) => void;
-  /** Notified at `finishTurn` with the turn's complete stage record (#27). */
+  /**
+   * Notified at `finishTurn`, once per turn, with the turn's stage record as it stands when the round closes (#27). For the first round of a `full`-mode prompt
+   * on real Pi that is before `agent_end`, so `synthesize` and `ground` are not in it yet; {@link GovernedLoop.recentTurns} has the completed record afterwards.
+   */
   onTurnRecorded?: (record: TurnRecord) => void;
   /**
-   * Notified at `finishTurn` when the turn was *not* governed — a stage gate broke, or a
-   * stage never reported. Pi swallows handler exceptions, so without this the turn would
-   * simply look fine. See docs/decisions/0003-governed-runtime.md.
+   * Notified when a turn was *not* governed — a stage gate broke, a decision was not honoured, or a stage never reported. At most once per turn record. Each
+   * stage is judged when it can no longer arrive: a round's own stages (and `plan`) when the round closes, `synthesize` and `ground` at `agent_end`, or when
+   * the prompt ends if `agent_end` never came. Pi swallows handler exceptions, so without this the turn would simply look fine. See
+   * docs/decisions/0003-governed-runtime.md.
    */
   onUngoverned?: (record: TurnRecord, reason: string) => void;
 }
@@ -226,11 +233,24 @@ export class GovernedLoop {
    */
   private tracedUnits: TracedUnit[] | undefined;
   /**
+   * Why this PROMPT's planner output could not be read as a trace, when that is the case
+   * ({@link setTraceUnreadable}). Set and cleared with {@link tracedUnits}, never alongside
+   * it: a prompt has a readable trace, an unreadable one, or none.
+   */
+  private traceUnreadable: string | undefined;
+  /**
    * The skill the user chose that the planner then refused, for the rest of the prompt. While it is set and no skill
    * is in force, every action is held: dropping the choice would leave the prompt with fewer limits than the one
    * the user asked for. A new prompt clears it.
    */
   private refusedChoice: { skill: SkillSelected; reason: string } | undefined;
+  /**
+   * The first stage decision of the current PROMPT that came back `errored` or `violated`: the runtime's own gate
+   * broke, or its decision was not honoured. Prompt-scoped like {@link activeSkill}: {@link beginTurn} does NOT
+   * clear it (a round is not a prompt), a new input, a custom-message run start and the prompt's end do. Read
+   * through {@link gateHealthy} / {@link gateFailure}.
+   */
+  private gateFailed: StageDecision | undefined;
   /** How much of the cycle this turn is accountable for. */
   private mode: GovernanceMode = "full";
   /**
@@ -249,6 +269,17 @@ export class GovernedLoop {
    * prompt; `agent_end` fires once per prompt, so this must not move with it).
    */
   private promptCorrelationId: string | undefined;
+  /**
+   * Whether the current prompt's `synthesize`/`ground` can no longer arrive: `agent_end` has been handled, or the prompt ended, or a new one began. False from
+   * the prompt's `before_agent_start` until then. See {@link closePromptStages}.
+   */
+  private promptStagesClosed = false;
+  /**
+   * The prompt's first-round record whose verdict is still owed: its round closed with nothing wrong and with `synthesize`/`ground` still able to arrive, so
+   * it was not announced then. {@link closePromptStages} judges it, once. Held here as well as in {@link history} so a prompt with more rounds than the
+   * history window keeps a place for its late stages and is still judged.
+   */
+  private deferred: TurnRecord | undefined;
   /**
    * True from {@link finishTurn} until the next {@link beginTurn} — disambiguates, for
    * {@link recordLateStage}, "the live turn" from "the turn `this.turn`/`this.ledger` still
@@ -286,6 +317,11 @@ export class GovernedLoop {
    * {@link onInputlessRunStart}, which leaves this field alone.
    */
   private consumedGeneration: number | undefined;
+  /**
+   * A custom-message run has started ({@link onInputlessRunStart}) and its `agent_start` has not arrived yet. What was
+   * recorded in between (its plan stage's verdicts) belongs to that run, so {@link onAgentStart} must not clear it.
+   */
+  private inputlessRunPending = false;
 
   constructor(options: GovernedLoopOptions = {}) {
     this.checker = options.checker ?? passThroughChecker;
@@ -378,6 +414,9 @@ export class GovernedLoop {
     // Reuse the round `turn_start` opened ONLY while it is still open. A continuation round leaves `roundOpener` at "turn_start" for good (real Pi never fires
     // `before_agent_start` for it), so the NEXT prompt's `before_agent_start` arrives with that flag stale and the previous round closed: reusing it there put the new
     // prompt's `plan` into the old prompt's closed turn and pointed `promptCorrelationId` at it. A closed round means a new prompt: open a new one.
+    // A new prompt: whatever the previous one still owed can no longer arrive, and this one's `synthesize`/`ground` are due from here.
+    this.closePromptStages();
+    this.promptStagesClosed = false;
     if (this.roundOpener === "turn_start" && !this.turnClosed) {
       this.roundOpener = undefined;
       this.promptCorrelationId = this.turn.correlationId;
@@ -394,7 +433,18 @@ export class GovernedLoop {
    * {@link TurnLedger.run} for why an error must not reach Pi.
    */
   async stage(stage: Stage, body: () => Promise<StageOutcome | void>): Promise<void> {
-    await this.ledger.run(stage, body);
+    const ledger = this.ledger;
+    await ledger.run(stage, body);
+    this.noteGateFailure(ledger.record().decisions);
+  }
+
+  /**
+   * Remember the prompt's first `errored`/`violated` decision; see {@link gateFailed}. Callers hand in the round's
+   * whole record rather than the one decision they produced: tool calls can be evaluated concurrently, so "the last
+   * decision" is not reliably the caller's own.
+   */
+  private noteGateFailure(decisions: readonly StageDecision[]): void {
+    this.gateFailed ??= decisions.find((d) => d.status === "errored" || d.status === "violated");
   }
 
   /**
@@ -437,14 +487,47 @@ export class GovernedLoop {
     // `finishTurn` already copied its decisions into the pushed history entry would update
     // the live object silently, with nothing readable ever seeing the change.
     if (this.turn.correlationId === targetId && !this.turnClosed) {
-      await this.ledger.run(stage, body);
+      await this.stage(stage, body);
       return;
     }
     const index = this.history.findIndex((record) => record.correlationId === targetId);
-    if (index === -1) return;
-    const entry = this.history[index];
+    // A record that aged out of the history window while its verdict was still owed is kept in `deferred`, so its late stages still have a place.
+    const held = this.deferred?.correlationId === targetId ? this.deferred : undefined;
+    const entry = index === -1 ? held : this.history[index];
+    if (entry === undefined) return;
     const decision = await runStageBody(stage, targetId, body);
-    this.history[index] = { ...entry, decisions: [...entry.decisions, decision] };
+    this.noteGateFailure([decision]);
+    const patched = { ...entry, decisions: [...entry.decisions, decision] };
+    if (index !== -1) this.history[index] = patched;
+    if (held) this.deferred = patched;
+  }
+
+  /**
+   * The stages `record` owes that have not reported and may still arrive: `synthesize` and `ground` of the current prompt's first round, from its
+   * `before_agent_start` until {@link closePromptStages}. Empty for every other record: a continuation round and a `tool`-mode turn never owed them, and once
+   * the prompt's stages are closed a stage that is absent is missing, not pending.
+   *
+   * For a reader that looks at a record while the prompt is still running (`/kcp evidence`): such a record is neither governed nor ungoverned yet.
+   */
+  pendingStages(record: TurnRecord): readonly Stage[] {
+    if (this.promptStagesClosed || record.correlationId !== this.promptCorrelationId) return [];
+    return missingStages(record).filter((stage) => PROMPT_END_STAGES.includes(stage));
+  }
+
+  /**
+   * Close the current prompt's `synthesize`/`ground`: from here they can no longer arrive, so the first round whose verdict was held back for them at
+   * {@link finishTurn} is judged now, against everything it owes, and announced if it is not governed. Called after `agent_end` has recorded them (the normal
+   * case), when the prompt ends ({@link endPrompt}: a run whose `agent_end` never came), and when a new prompt begins. Calling it again changes nothing, so
+   * a record is announced at most once.
+   */
+  closePromptStages(): void {
+    this.promptStagesClosed = true;
+    const held = this.deferred;
+    if (held === undefined) return;
+    this.deferred = undefined;
+    // `held` is the record with every late stage it received: `recordLateStage` keeps it in step with the copy in `history`.
+    const reason = ungovernedReason(held);
+    if (reason) this.hooks.onUngoverned?.(held, reason);
   }
 
   /**
@@ -461,12 +544,25 @@ export class GovernedLoop {
   }
 
   /**
-   * Whether the runtime's own gate is intact for this turn — no stage has errored yet.
-   * Once false, the runtime cannot claim to know what is authorized, which is what the
-   * fail-closed posture acts on. Resets at {@link beginTurn}.
+   * Whether the runtime's own gate is intact for this PROMPT: no stage has errored, and no approval went
+   * unhonoured (`violated`), in any round of it so far. Once false, the runtime cannot claim to know what is
+   * authorized, which is what the fail-closed posture (`gateFailurePosture: "block"`) acts on.
+   *
+   * A gate failure is a fact about the prompt it happened in, so it holds across rounds: Pi starts a new round
+   * (`turn_start` -> {@link beginTurn}) after every tool call, and a posture that reset there would hold for one
+   * round only. It clears where the prompt's other state clears: {@link observeInput} (a new prompt),
+   * {@link onInputlessRunStart} (a custom-message run) and {@link endPrompt}. NOT at {@link onAgentStart}: Pi fires
+   * `before_agent_start`, where the plan stage runs, before `agent_start`, so clearing there would discard a
+   * failure that belongs to the very run that is starting. It is not retroactive: calls decided before the failure
+   * stay decided.
    */
   gateHealthy(): boolean {
-    return erroredStages(this.ledger.record()).length === 0;
+    return this.gateFailed === undefined;
+  }
+
+  /** The decision that made {@link gateHealthy} false for this prompt, when one did. */
+  gateFailure(): StageDecision | undefined {
+    return this.gateFailed;
   }
 
   /**
@@ -520,12 +616,17 @@ export class GovernedLoop {
    * governance, say so explicitly. A turn that quietly skipped the gate is the failure
    * mode this exists to make impossible.
    *
-   * `onTurnRecorded`/`onUngoverned` fire exactly once, here, with whatever is known at THIS
-   * instant — an honest snapshot, not a final one. `agent_end`'s synthesize/ground stages
-   * (see {@link recordLateStage}) routinely arrive after this call, on real Pi 0.80.6, and
-   * can complete the picture — but only for a caller that re-reads {@link recentTurns} or
-   * calls {@link ungovernedReason} on it fresh afterward. A caller that only ever looks at
-   * this call's own hook arguments will not see the completed record.
+   * `onTurnRecorded` fires exactly once, here, with whatever is known at THIS instant — an
+   * honest snapshot, not a final one. `agent_end`'s synthesize/ground stages (see
+   * {@link recordLateStage}) arrive after this call on real Pi and complete the picture for a
+   * caller that re-reads {@link recentTurns} afterwards; a caller that only ever looks at this
+   * call's own hook argument will not see the completed record.
+   *
+   * `onUngoverned` judges each stage when it can no longer arrive. Everything that belongs to the round is judged here, as is `plan`, which is recorded
+   * before the round closes. `synthesize` and `ground` of the prompt's first round are not due until `agent_end` ({@link pendingStages}), so while they are
+   * pending their absence is not a finding and is left out of the reason. A round with something else wrong is announced here, at once, for that. A round
+   * with nothing else wrong is not announced here: {@link closePromptStages} judges it when the two stages can no longer arrive. Either way a record is
+   * announced at most once, so a round announced here is not announced again if `synthesize`/`ground` later fail to report; the record itself shows it.
    */
   finishTurn(): TurnRecord {
     const record = this.ledger.record();
@@ -533,8 +634,10 @@ export class GovernedLoop {
     if (this.history.length > TURN_HISTORY_LIMIT) this.history.shift();
     this.turnClosed = true;
     this.hooks.onTurnRecorded?.(record);
-    const reason = ungovernedReason(record);
+    const pending = this.pendingStages(record);
+    const reason = ungovernedReason(withoutPending(record, pending));
     if (reason) this.hooks.onUngoverned?.(record, reason);
+    else if (pending.length > 0) this.deferred = record;
     return record;
   }
 
@@ -565,6 +668,7 @@ export class GovernedLoop {
    */
   setTracedUnits(units: TracedUnit[]): SkillSelected | undefined {
     this.tracedUnits = units;
+    this.traceUnreadable = undefined;
     const active = this.activeSkill;
     if (!active) return undefined;
 
@@ -579,8 +683,31 @@ export class GovernedLoop {
     return active;
   }
 
+  /**
+   * Record that the planner answered this PROMPT with output that is not a trace. There is
+   * then no verdict for any skill: an earlier trace is dropped, and every selection for
+   * the rest of the prompt is adjudicated as unchecked ({@link adjudicateSkill}), with this
+   * reason. The caller reports the plan stage as errored; this only keeps the skill record
+   * from reading as if a trace had passed it.
+   */
+  setTraceUnreadable(reason: string): void {
+    this.tracedUnits = undefined;
+    this.traceUnreadable = reason;
+  }
+
   /** The admission verdict for a skill against this prompt's traced units. */
   adjudicateSkill(skill: SkillSelected): SkillAdmission {
+    // The planner answered and its output could not be read. Same rule as a prompt whose
+    // planner did not run (below): the skill is not refused, and it is not governed. The
+    // reason says which of the two it was.
+    if (this.traceUnreadable !== undefined) {
+      return {
+        admitted: true,
+        governed: false,
+        reason: `${this.traceUnreadable}; skill "${skill.skillName}" was not checked against the planner's gates`,
+        failedGates: [],
+      };
+    }
     // No trace means the plan stage did not run this prompt, not that everything is
     // refused. Gating is opt-in; a missing verdict must not become a silent denial.
     if (!this.tracedUnits) {
@@ -637,9 +764,13 @@ export class GovernedLoop {
    * mid-run would wrongly end an in-force selection.
    */
   observeInput(text: string, commands: readonly SlashCommandInfo[] = []): SkillSelected | undefined {
+    // A new prompt while idle: the previous prompt's run is over, so nothing of it can still arrive.
+    this.closePromptStages();
     this.activeSkill = undefined;
     this.refusedChoice = undefined;
     this.tracedUnits = undefined;
+    this.traceUnreadable = undefined;
+    this.gateFailed = undefined;
     this.promptGeneration += 1;
     const forced = detectForcedSkill(text, commands);
     return forced ? this.noteSkillSelected(forced) : undefined;
@@ -656,6 +787,7 @@ export class GovernedLoop {
    * discriminator.
    */
   onBeforeAgentStart(): void {
+    this.closePromptStages(); // a new run is starting: the previous prompt's stages can no longer arrive
     this.consumedGeneration = this.promptGeneration;
   }
 
@@ -671,9 +803,13 @@ export class GovernedLoop {
    * adopt it at {@link onAgentStart}.
    */
   onInputlessRunStart(): void {
+    this.inputlessRunPending = true;
+    this.closePromptStages(); // a new run is starting: the previous prompt's stages can no longer arrive
     this.activeSkill = undefined;
     this.refusedChoice = undefined;
     this.tracedUnits = undefined;
+    this.traceUnreadable = undefined;
+    this.gateFailed = undefined;
   }
 
   /**
@@ -733,12 +869,21 @@ export class GovernedLoop {
       }
       return;
     }
+    // A custom-message run: it cleared the previous prompt's state at its `before_agent_start`, and its plan stage has
+    // installed its own verdicts since. Those verdicts (the trace, or the note that it was unreadable) belong to this
+    // run and stay. A skill selection is still not this run's own (it has no input), so that is cleared as ever.
+    const inputlessRun = this.inputlessRunPending;
+    this.inputlessRunPending = false;
     const noConfirmedInput = this.consumedGeneration !== this.promptGeneration;
     const alreadyClaimed = this.runStartGeneration === this.promptGeneration;
-    if (noConfirmedInput || alreadyClaimed) {
+    if (inputlessRun) {
+      this.activeSkill = undefined;
+      this.refusedChoice = undefined;
+    } else if (noConfirmedInput || alreadyClaimed) {
       this.activeSkill = undefined;
       this.refusedChoice = undefined;
       this.tracedUnits = undefined;
+      this.traceUnreadable = undefined;
     }
     this.runStartGeneration = this.promptGeneration;
     this.runActive = true;
@@ -769,9 +914,15 @@ export class GovernedLoop {
    */
   endPrompt(): void {
     if (this.runStartGeneration === undefined || this.runStartGeneration === this.promptGeneration) {
+      // The prompt is over. If its `agent_end` never came (a run that failed before it), `synthesize`/`ground` never will: the first round is judged now.
+      // Under the same guard as the rest: a newer prompt that superseded this one closed this one's stages when it began ({@link observeInput}), and what is
+      // open now would be its own.
+      this.closePromptStages();
       this.activeSkill = undefined;
       this.refusedChoice = undefined;
       this.tracedUnits = undefined;
+      this.traceUnreadable = undefined;
+      this.gateFailed = undefined;
     }
     this.runActive = false;
   }
@@ -785,12 +936,17 @@ export class GovernedLoop {
    *  - only once the call is conformant does a detected agent skill load (read of
    *    SKILL.md) take effect (#70): the read is judged by the scope it was issued under,
    *    and a blocked read swaps nothing.
+   *
+   * `holdReason`, when given, is the caller's fail-closed refusal (the `block` gate-failure posture): a call that
+   * passes conformance is then refused with it BEFORE it can take effect, so it selects no skill and settles no
+   * purchase. A call conformance refuses keeps conformance's own reason and records.
    */
   async evaluateToolCall(
     toolName: string,
     input: Record<string, unknown>,
     ctx: ConformanceContext,
     commands: readonly SlashCommandInfo[] = [],
+    holdReason?: string,
   ): Promise<GovernanceDecision> {
     const skillLoad = detectAgentSkillLoad(toolName, input, commands);
 
@@ -828,6 +984,11 @@ export class GovernedLoop {
       // non-conformant SKILL.md read is blocked here too, and never becomes a selection.
       this.hooks.onBlocked?.(action, verdict.reason);
       return { block: true, reason: verdict.reason, ...(verdict.prohibited ? { prohibited: verdict.prohibited } : {}) };
+    }
+
+    if (holdReason !== undefined) {
+      this.hooks.onBlocked?.(action, holdReason);
+      return { block: true, reason: holdReason };
     }
 
     // The read was conformant under whatever skill was already active — now it can take

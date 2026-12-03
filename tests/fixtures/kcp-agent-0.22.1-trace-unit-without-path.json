@@ -1,0 +1,229 @@
+{
+  "task": "deploy thing",
+  "taskTerms": [
+    "deploy",
+    "thing"
+  ],
+  "asOf": "2026-12-03",
+  "capabilities": {
+    "role": "agent",
+    "paymentMethods": [
+      "free"
+    ],
+    "credentials": []
+  },
+  "plan": {
+    "task": "deploy thing",
+    "manifest": {
+      "project": "t",
+      "version": "1.0.0",
+      "kcpVersion": "0.14",
+      "source": "/work/knowledge.yaml"
+    },
+    "trust": {
+      "requiresAttestation": false,
+      "agentCanAttest": true,
+      "note": "no manifest-level attestation requirement"
+    },
+    "asOf": "2026-12-03",
+    "options": {
+      "capabilities": {
+        "role": "agent",
+        "paymentMethods": [
+          "free"
+        ],
+        "credentials": []
+      },
+      "maxUnits": 5,
+      "strict": false
+    },
+    "selected": [
+      {
+        "id": "nopath",
+        "path": "",
+        "intent": "deploy thing",
+        "score": 6,
+        "reasons": [
+          "intent matches 2 term(s)"
+        ],
+        "payment": {
+          "method": "free",
+          "affordable": true
+        },
+        "requiresAttestation": false,
+        "loadEligible": true
+      }
+    ],
+    "skipped": [],
+    "federation": [],
+    "budget": {
+      "rateTier": "default",
+      "perRequestCosts": [],
+      "note": "all selected units are free to load at the resolved tier."
+    },
+    "context": {
+      "approximate": false,
+      "unmeasured": 1,
+      "note": "no context budget set."
+    },
+    "warnings": []
+  },
+  "units": [
+    {
+      "id": "nopath",
+      "path": "",
+      "intent": "deploy thing",
+      "outcome": "selected",
+      "gates": [
+        {
+          "gate": "audience",
+          "passed": true,
+          "detail": "role 'agent' in [\"agent\"]"
+        },
+        {
+          "gate": "not_for",
+          "passed": true,
+          "detail": "no not_for declarations"
+        },
+        {
+          "gate": "temporal",
+          "passed": true,
+          "detail": "no temporal constraint"
+        },
+        {
+          "gate": "deprecated",
+          "passed": true,
+          "detail": "not deprecated"
+        },
+        {
+          "gate": "supersession",
+          "passed": true,
+          "detail": "no supersession declared"
+        },
+        {
+          "gate": "relevance",
+          "passed": true,
+          "detail": "score 6: intent matches 2 term(s)"
+        },
+        {
+          "gate": "skill_eligibility",
+          "passed": true,
+          "detail": "not a governed procedure"
+        },
+        {
+          "gate": "attestation",
+          "passed": true,
+          "detail": "no attestation required"
+        },
+        {
+          "gate": "payment",
+          "passed": true,
+          "detail": "free"
+        },
+        {
+          "gate": "access",
+          "passed": true,
+          "detail": "public access"
+        },
+        {
+          "gate": "strict",
+          "passed": true,
+          "detail": "non-strict mode"
+        },
+        {
+          "gate": "max_units",
+          "passed": true,
+          "detail": "position 1 within cap of 5"
+        },
+        {
+          "gate": "money_budget",
+          "passed": true,
+          "detail": "no budget ceiling set"
+        },
+        {
+          "gate": "context_budget",
+          "passed": true,
+          "detail": "no context budget set"
+        }
+      ],
+      "score": 6,
+      "tokens": {
+        "source": "unmeasured"
+      }
+    }
+  ],
+  "gateSummary": [
+    {
+      "gate": "audience",
+      "passed": 1,
+      "failed": 0
+    },
+    {
+      "gate": "not_for",
+      "passed": 1,
+      "failed": 0
+    },
+    {
+      "gate": "temporal",
+      "passed": 1,
+      "failed": 0
+    },
+    {
+      "gate": "deprecated",
+      "passed": 1,
+      "failed": 0
+    },
+    {
+      "gate": "supersession",
+      "passed": 1,
+      "failed": 0
+    },
+    {
+      "gate": "relevance",
+      "passed": 1,
+      "failed": 0
+    },
+    {
+      "gate": "skill_eligibility",
+      "passed": 1,
+      "failed": 0
+    },
+    {
+      "gate": "attestation",
+      "passed": 1,
+      "failed": 0
+    },
+    {
+      "gate": "payment",
+      "passed": 1,
+      "failed": 0
+    },
+    {
+      "gate": "access",
+      "passed": 1,
+      "failed": 0
+    },
+    {
+      "gate": "strict",
+      "passed": 1,
+      "failed": 0
+    },
+    {
+      "gate": "max_units",
+      "passed": 1,
+      "failed": 0
+    },
+    {
+      "gate": "money_budget",
+      "passed": 1,
+      "failed": 0
+    },
+    {
+      "gate": "context_budget",
+      "passed": 1,
+      "failed": 0
+    }
+  ],
+  "schemaVersion": 1,
+  "kind": "trace"
+}
