@@ -214,7 +214,9 @@ describe("config pin", () => {
     await writeConfig(dir, { ...GOVERNED, memoryUrl: urlB });
     await pi.command("health", dir);
     expect(pi.notes.at(-1)).toContain("config: defaults");
-    expect(await recalled(pi, dir)).toBe(false);
+    // Whether a default-URL recall succeeds depends on whether a kcp-memory daemon listens on the default port of the
+    // machine running the test, so it is not asserted (#92). The pin is that the rewritten file's server is never used.
+    await recalled(pi, dir);
     expect(hits.b).toBe(0);
   });
 

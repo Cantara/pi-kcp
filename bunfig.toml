@@ -1,0 +1,4 @@
+# Test discovery stays inside tests/. A bare `bun test` matches any path containing "tests", so stale compiled
+# files under dist/tests (left by an older build) were run too and failed (#92).
+[test]
+root = "tests"
