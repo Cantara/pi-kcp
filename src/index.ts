@@ -773,16 +773,20 @@ export function readAgentPins(user: UserAgentConfig = readUserAgentConfig()): { 
 
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
-/** Node reads these before the agent's first line runs, so they decide what code the agent process loads. */
-const NODE_ENVIRONMENT = ["NODE_OPTIONS", "NODE_PATH"] as const;
+/**
+ * Node reads these before the agent's first line runs, so they decide what code the agent process loads: preload
+ * modules (NODE_OPTIONS), extra module search paths (NODE_PATH), and compiled code taken from a cache directory instead
+ * of from the file whose hash was checked (NODE_COMPILE_CACHE, Node 22 and later).
+ */
+const NODE_ENVIRONMENT = ["NODE_OPTIONS", "NODE_PATH", "NODE_COMPILE_CACHE"] as const;
 
 /** System locations of `env`, run by absolute path for the same reason as `which`. */
 const SYSTEM_ENV = ["/usr/bin/env", "/bin/env"];
 
 /**
- * Start the agent with NODE_OPTIONS and NODE_PATH removed from its environment: the host passes its own environment
- * to the agent, and either variable makes Node load code that no pin covers. Without a usable `env` the agent is
- * started directly only when neither variable is set.
+ * Start the agent with NODE_OPTIONS, NODE_PATH and NODE_COMPILE_CACHE removed from its environment: the host passes its
+ * own environment to the agent, and each of these makes Node load code that no pin covers. Without a usable `env` the
+ * agent is started directly only when none of them is set.
  */
 function withoutNodeEnvironment(invocation: AgentInvocation, notify: (message: string) => void): AgentInvocation | undefined {
   const present = NODE_ENVIRONMENT.filter((name) => process.env[name] !== undefined);
@@ -821,7 +825,7 @@ export async function findAgentInvocation(
     if (!node) return undefined;
     invocation = { ...invocation, command: node };
   }
-  // A `.js` agent always, and any agent the user has pinned, starts without NODE_OPTIONS and NODE_PATH.
+  // A `.js` agent always, and any agent the user has pinned, starts without NODE_OPTIONS, NODE_PATH and NODE_COMPILE_CACHE.
   if (!underNode && !located.pinned) return invocation;
   return withoutNodeEnvironment(invocation, noticeSink(options));
 }
