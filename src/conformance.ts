@@ -58,6 +58,13 @@ export interface ConformanceResult {
  */
 export interface ConformanceChecker {
   check(action: ObservedAction, ctx: ConformanceContext): Promise<ConformanceResult>;
+  /**
+   * Optional: confirm that a detected `SKILL.md` read is the file of a registered skill unit.
+   * Returns the selection (named after the registered unit) or `undefined` when the path is
+   * not a registered skill, in which case the read selects nothing. A checker that omits this
+   * accepts every detected read as a selection.
+   */
+  resolveSkillRead?(skill: SkillSelected, ctx: ConformanceContext): Promise<SkillSelected | undefined>;
 }
 
 /** Default allow-all checker used when no conformance policy is wired in. */

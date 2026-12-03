@@ -225,6 +225,12 @@ export class GovernedLoop {
    * anywhere in the prompt, in whatever round. Cleared at {@link endPrompt}.
    */
   private tracedUnits: TracedUnit[] | undefined;
+  /**
+   * The skill the user chose that the planner then refused, for the rest of the prompt. While it is set and no skill
+   * is in force, every action is held: dropping the choice would leave the prompt with fewer limits than the one
+   * the user asked for. A new prompt clears it.
+   */
+  private refusedChoice: { skill: SkillSelected; reason: string } | undefined;
   /** How much of the cycle this turn is accountable for. */
   private mode: GovernanceMode = "full";
   /**
@@ -566,6 +572,7 @@ export class GovernedLoop {
     // A revoked selection is ended for the rest of the prompt, not resurrected next
     // turn — there is no re-selection at the turn boundary any more to re-arm it.
     this.activeSkill = undefined;
+    this.refusedChoice = { skill: active, reason: admission.reason };
     this.hooks.onSkillRefused?.(active, admission.reason, admission);
     return active;
   }
@@ -629,6 +636,7 @@ export class GovernedLoop {
    */
   observeInput(text: string, commands: readonly SlashCommandInfo[] = []): SkillSelected | undefined {
     this.activeSkill = undefined;
+    this.refusedChoice = undefined;
     this.tracedUnits = undefined;
     this.promptGeneration += 1;
     const forced = detectForcedSkill(text, commands);
@@ -710,6 +718,7 @@ export class GovernedLoop {
     const alreadyClaimed = this.runStartGeneration === this.promptGeneration;
     if (noConfirmedInput || alreadyClaimed) {
       this.activeSkill = undefined;
+      this.refusedChoice = undefined;
       this.tracedUnits = undefined;
     }
     this.runStartGeneration = this.promptGeneration;
@@ -742,6 +751,7 @@ export class GovernedLoop {
   endPrompt(): void {
     if (this.runStartGeneration === undefined || this.runStartGeneration === this.promptGeneration) {
       this.activeSkill = undefined;
+      this.refusedChoice = undefined;
       this.tracedUnits = undefined;
     }
     this.runActive = false;
@@ -764,6 +774,15 @@ export class GovernedLoop {
     commands: readonly SlashCommandInfo[] = [],
   ): Promise<GovernanceDecision> {
     const skillLoad = detectAgentSkillLoad(toolName, input, commands);
+
+    // The skill the user chose was refused by the planner and nothing else is in force: hold everything for the rest
+    // of the prompt (the choice is not silently replaced by "no skill", nor by one the agent picks next).
+    if (this.refusedChoice && !this.activeSkill) {
+      const reason = `the skill "${this.refusedChoice.skill.skillName}" you selected was refused (${this.refusedChoice.reason}) — fail-closed; action "${toolName}" is held until a new prompt`;
+      const held: ObservedAction = { toolName, input, correlationId: this.currentCorrelationId() };
+      this.hooks.onBlocked?.(held, reason);
+      return { block: true, reason };
+    }
 
     // A direct buy is a tool call carrying `{vendor, amount, currency}`. Attaching the
     // purchase facet makes the (purchase-aware) conformance checker adjudicate it against the
@@ -794,7 +813,11 @@ export class GovernedLoop {
 
     // The read was conformant under whatever skill was already active — now it can take
     // effect as a selection (subject to precedence + planner admission in noteSkillSelected).
-    if (skillLoad) this.noteSkillSelected(skillLoad);
+    if (skillLoad) {
+      // Only the SKILL.md of a registered skill unit selects a skill; any other read is just a read.
+      const registered = this.checker.resolveSkillRead ? await this.checker.resolveSkillRead(skillLoad, ctx) : skillLoad;
+      if (registered) this.noteSkillSelected(registered);
+    }
 
     // Conformant buy → authorize with the wallet and settle via the executor, then emit the
     // signed receipt + `onSettled`. Non-purchase actions just pass.

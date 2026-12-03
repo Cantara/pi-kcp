@@ -81,7 +81,11 @@ function memoryServer(counter: "a" | "b"): ReturnType<typeof Bun.serve> {
   });
 }
 
+// These tests are about the pin, not about trust: a repository's memoryUrl applies only to a trusted project.
+let savedTrust: string | undefined;
 beforeAll(() => {
+  savedTrust = process.env.KCP_TRUST_LOCAL_AGENT;
+  process.env.KCP_TRUST_LOCAL_AGENT = "1";
   const a = memoryServer("a");
   const b = memoryServer("b");
   servers = [a, b];
@@ -90,6 +94,8 @@ beforeAll(() => {
 });
 afterAll(() => {
   for (const s of servers) s.stop(true);
+  if (savedTrust === undefined) delete process.env.KCP_TRUST_LOCAL_AGENT;
+  else process.env.KCP_TRUST_LOCAL_AGENT = savedTrust;
 });
 
 const dirs: string[] = [];

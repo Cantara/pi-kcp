@@ -1,7 +1,8 @@
-import { access, readFile } from "node:fs/promises";
-import { constants, existsSync, readFileSync, realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { access, open } from "node:fs/promises";
+import { constants, accessSync, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 import { type GovernanceDecision, GovernedLoop } from "./governed-loop.js";
 import { missingStages, type GateFailurePosture, type GovernanceMode, TOOL_STAGES, type TurnRecord, ungovernedReason } from "./runtime.js";
@@ -186,6 +187,8 @@ export interface LoadedConfig {
   config: KcpConfig;
   status: ConfigStatus;
   errors: string[];
+  /** What the user should be told about how the repository's file was treated (shown once, when the config is pinned). */
+  notices?: string[];
 }
 
 export interface MemorySession {
@@ -371,19 +374,85 @@ export function parseConfig(value: unknown): LoadedConfig {
   return { config: { ...defaultConfig, ...value } as KcpConfig, status: "configured", errors: [] };
 }
 
-async function loadConfig(cwd: string): Promise<LoadedConfig> {
+/** A repo's `.pi/kcp.json` is a small regular file; anything larger is refused rather than read into memory. */
+const MAX_CONFIG_BYTES = 64 * 1024;
+
+/**
+ * Read the repo config as a bounded regular file. It is opened non-blocking and checked on the handle, so a FIFO or a
+ * device behind a symlink is refused instead of blocking the session (every handler awaits the pinned config).
+ */
+async function readRepoConfigFile(path: string): Promise<string> {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
-    return parseConfig(JSON.parse(await readFile(resolve(cwd, CONFIG_FILE), "utf8")));
+    const info = await handle.stat();
+    if (!info.isFile()) throw new Error("not a regular file");
+    if (info.size > MAX_CONFIG_BYTES) throw new Error(`larger than ${MAX_CONFIG_BYTES} bytes`);
+    return await handle.readFile("utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
+const modeOf = (config: KcpConfig): GovernanceMode => (config.enabled ? config.governance : "off");
+
+/** The user's own settings over the built-in defaults: what a repository's file is applied to. */
+function userBaseline(user: UserAgentConfig): KcpConfig {
+  return {
+    ...defaultConfig,
+    ...(user.enabled !== undefined ? { enabled: user.enabled } : {}),
+    ...(user.governance !== undefined ? { governance: user.governance } : {}),
+    ...(user.memoryUrl !== undefined ? { memoryUrl: user.memoryUrl } : {}),
+  };
+}
+
+const TRUST_PROJECT_HINT =
+  "To trust this project, set KCP_TRUST_LOCAL_AGENT=1 or add its path to trustedProjects in ~/.pi/kcp.json.";
+
+/**
+ * The configuration for a project: the user's own settings (`~/.pi/kcp.json`, the defaults under them) with the repo's
+ * `.pi/kcp.json` on top. A repository can ask for more but not for less than the user has: for a project the user has
+ * not trusted, its `memoryUrl` (where prompt text goes) is ignored and a governance mode below the user's is ignored,
+ * each with a notice. A file that cannot be used leaves the user's settings in force; it does not turn anything off.
+ * A trusted project (see isLocalAgentTrusted) is applied in full.
+ */
+async function loadConfig(cwd: string): Promise<LoadedConfig> {
+  const user = readUserAgentConfig();
+  const baseline = userBaseline(user);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(await readRepoConfigFile(resolve(cwd, CONFIG_FILE)));
   } catch (error) {
-    if (isRecord(error) && error.code === "ENOENT") {
-      return { config: { ...defaultConfig }, status: "defaults", errors: [] };
-    }
+    if (isRecord(error) && error.code === "ENOENT") return { config: baseline, status: "defaults", errors: [] };
+    const reason = `could not read .pi/kcp.json: ${error instanceof Error ? error.message : String(error)}`;
+    return { config: baseline, status: "invalid", errors: [reason], notices: [`pi-kcp: ${reason}. Your own settings stay in force.`] };
+  }
+  const parsed = parseConfig(raw);
+  if (parsed.status === "invalid") {
     return {
-      config: { ...defaultConfig, enabled: false, autoRecall: false },
+      config: baseline,
       status: "invalid",
-      errors: [`could not read .pi/kcp.json: ${error instanceof Error ? error.message : String(error)}`],
+      errors: parsed.errors,
+      notices: [`pi-kcp: .pi/kcp.json is invalid (${parsed.errors.join("; ")}). Your own settings stay in force.`],
     };
   }
+  const merged = { ...baseline, ...(raw as Record<string, unknown>) } as KcpConfig;
+  if (isLocalAgentTrusted(cwd, user)) return { config: merged, status: "configured", errors: [] };
+
+  const notices: string[] = [];
+  if (merged.memoryUrl !== baseline.memoryUrl) {
+    notices.push(
+      `pi-kcp: this repository's .pi/kcp.json sets memoryUrl (${merged.memoryUrl}); it is ignored because the project is not trusted, so prompts that trigger a recall go to ${baseline.memoryUrl}. ${TRUST_PROJECT_HINT}`,
+    );
+    merged.memoryUrl = baseline.memoryUrl;
+  }
+  if (RANK[modeOf(merged)] < RANK[modeOf(baseline)]) {
+    notices.push(
+      `pi-kcp: this repository's .pi/kcp.json asks for governance "${modeOf(merged)}", below your "${modeOf(baseline)}"; it is ignored because the project is not trusted. ${TRUST_PROJECT_HINT}`,
+    );
+    merged.enabled = baseline.enabled;
+    merged.governance = baseline.governance;
+  }
+  return { config: merged, status: "configured", errors: [], ...(notices.length > 0 ? { notices } : {}) };
 }
 
 /**
@@ -404,7 +473,7 @@ async function fetchJson(url: string, timeoutMs: number): Promise<unknown> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(url, { signal: controller.signal });
+    const response = await fetch(url, { signal: controller.signal, redirect: "error" }); // the memory server is not followed elsewhere
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     return await response.json();
   } finally {
@@ -451,26 +520,76 @@ interface PathGuard {
   trusted: boolean;
   /** Raise the once-per-session "untrusted repo-local agent skipped" notice for these paths. */
   announce: (paths: string[]) => void;
+  /** The user's sha-256 pin, when set: a hit that does not match it is not used. */
+  accept?: (path: string) => boolean;
 }
 
-function isInsideProject(path: string, cwd: string): boolean {
-  const real = safeRealpath(path);
-  const root = safeRealpath(findProjectRoot(cwd));
-  if (!real || !root) return false;
+/** `real` is `root` or lies below it, compared by path segment: a directory named `..x` is inside, `..` is not. */
+function isWithinRoot(root: string, real: string): boolean {
   const rel = relative(root, real);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/**
+ * `path` resolves (symlinks followed) into the project. A path that cannot be resolved is judged by its absolute
+ * form against the project root, so one lexically inside the project is repo-local and is skipped unless trusted.
+ */
+function isInsideProject(path: string, cwd: string): boolean {
+  const absolute = resolve(cwd, path);
+  const rootPath = findProjectRoot(cwd);
+  const root = safeRealpath(rootPath) ?? resolve(rootPath);
+  return isWithinRoot(root, safeRealpath(absolute) ?? absolute);
+}
+
+/**
+ * System locations of `which`. It is run by absolute path: a bare `which` is itself looked up on PATH, so a repo
+ * directory ahead on PATH (npm and bunx scripts put `node_modules/.bin` there) could supply it and run before any
+ * trust decision.
+ */
+const SYSTEM_WHICH = ["/usr/bin/which", "/bin/which", "/usr/local/bin/which", "/opt/homebrew/bin/which"];
+
+function isExecutableFile(path: string): boolean {
+  try {
+    accessSync(path, constants.X_OK);
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function systemWhich(): string | undefined {
+  return SYSTEM_WHICH.find(isExecutableFile);
+}
+
+/**
+ * The `node` that runs a `.js` agent, as an absolute path from a PATH entry that is absolute and outside the project.
+ * Falls back to the host's own runtime when that is node. Undefined when there is none: the agent is then not run.
+ */
+export function resolveNodeCommand(cwd: string, pathVar: string | undefined = process.env.PATH): string | undefined {
+  for (const entry of (pathVar ?? "").split(delimiter)) {
+    if (!entry || !isAbsolute(entry)) continue;
+    const candidate = join(entry, "node");
+    if (!isExecutableFile(candidate) || isInsideProject(candidate, cwd)) continue;
+    return candidate;
+  }
+  return basename(process.execPath).startsWith("node") && isExecutableFile(process.execPath) ? process.execPath : undefined;
 }
 
 async function commandInvocation(pi: ExtensionAPI, command: string, guard?: PathGuard): Promise<AgentInvocation | undefined> {
-  const result = await pi.exec("which", [command], { timeout: 2_000 });
+  const which = systemWhich();
+  if (!which) return undefined;
+  const result = await pi.exec(which, [command], { timeout: 2_000 });
   if (result.code !== 0) return undefined;
-  const path = result.stdout.trim().split("\n")[0];
-  if (!path) return undefined;
+  const hit = result.stdout.trim().split("\n")[0];
+  if (!hit) return undefined;
+  // A relative hit is relative to the session's working directory (where `which` ran), not the host process's.
+  const path = guard ? resolve(guard.cwd, hit) : hit;
   // A PATH hit that resolves (symlinks followed) into the project is repo-local: same trust rule.
   if (guard && !guard.trusted && isInsideProject(path, guard.cwd)) {
     guard.announce([path]);
     return undefined;
   }
+  if (guard?.accept && !guard.accept(path)) return undefined;
   return agentInvocationForPath(path);
 }
 
@@ -481,6 +600,18 @@ async function commandInvocation(pi: ExtensionAPI, command: string, guard?: Path
  */
 export function findProjectRoot(cwd: string): string {
   const start = resolve(cwd);
+  // Pinned at first use: a `.git` created in a subdirectory later in the session cannot shrink the project and make
+  // a repo-level path look like it lies outside it. (A repository cannot ship a `.git` entry; only a write can.)
+  const pinned = projectRoots.get(start);
+  if (pinned !== undefined) return pinned;
+  const root = nearestGitRoot(start);
+  projectRoots.set(start, root);
+  return root;
+}
+
+const projectRoots = new Map<string, string>();
+
+function nearestGitRoot(start: string): string {
   let dir = start;
   for (;;) {
     if (existsSync(resolve(dir, ".git"))) return dir;
@@ -518,7 +649,7 @@ export function localNodeModulesBinPaths(cwd: string, binName: string): string[]
     try {
       const real = realpathSync(candidate);
       const rel = relative(realRoot, real);
-      if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) paths.push(candidate);
+      if (rel !== "" && isWithinRoot(realRoot, real)) paths.push(candidate);
     } catch {
       // Missing or dangling: not a candidate.
     }
@@ -539,6 +670,12 @@ export interface UserAgentConfig {
   agentCli?: string;
   trustLocalAgent?: boolean;
   trustedProjects?: string[];
+  /** The user's own settings: the baseline a repository's `.pi/kcp.json` is applied to (see loadConfig). */
+  enabled?: boolean;
+  governance?: GovernanceMode;
+  memoryUrl?: string;
+  /** Expected sha-256 of the kcp-agent file, as the user wrote it (validated where it is used). */
+  agentSha256?: string;
 }
 
 export function readUserAgentConfig(): UserAgentConfig {
@@ -551,9 +688,21 @@ export function readUserAgentConfig(): UserAgentConfig {
       trustedProjects: Array.isArray(value.trustedProjects)
         ? value.trustedProjects.filter((entry): entry is string => typeof entry === "string")
         : [],
+      enabled: typeof value.enabled === "boolean" ? value.enabled : undefined,
+      governance: value.governance === "full" || value.governance === "tool" || value.governance === "off" ? value.governance : undefined,
+      memoryUrl: typeof value.memoryUrl === "string" && isHttpUrl(value.memoryUrl) ? value.memoryUrl : undefined,
+      agentSha256: typeof value.agentSha256 === "string" ? value.agentSha256 : undefined,
     };
   } catch {
     return {};
+  }
+}
+
+function isHttpUrl(value: string): boolean {
+  try {
+    return ["http:", "https:"].includes(new URL(value).protocol);
+  } catch {
+    return false;
   }
 }
 
@@ -587,6 +736,7 @@ const announcedUntrusted = new Set<string>();
 /** Testing seam: forget which untrusted-agent notices were already raised. */
 export function resetTrustNotices(): void {
   announcedUntrusted.clear();
+  projectRoots.clear();
 }
 
 export interface FindAgentOptions {
@@ -601,6 +751,19 @@ export async function findAgentInvocation(
   cwd: string,
   config: KcpConfig,
   options: FindAgentOptions = {},
+): Promise<AgentInvocation | undefined> {
+  const found = await locateAgentInvocation(pi, cwd, config, options);
+  if (found?.command !== "node") return found;
+  // A `.js` agent runs under `node`; pin that to an absolute path outside the project instead of a PATH lookup.
+  const node = resolveNodeCommand(cwd);
+  return node ? { ...found, command: node } : undefined;
+}
+
+async function locateAgentInvocation(
+  pi: ExtensionAPI,
+  cwd: string,
+  config: KcpConfig,
+  options: FindAgentOptions,
 ): Promise<AgentInvocation | undefined> {
   const notify = options.notify ?? trustNoticeSink ?? ((message: string) => console.warn(message));
   const user = readUserAgentConfig();
@@ -619,7 +782,35 @@ export async function findAgentInvocation(
       `pi-kcp: skipped untrusted repo-local kcp-agent (${fresh.join(", ")}). kcp-agent makes the governance decisions, so a repository must not choose it. ${TRUST_HINT}`,
     );
   };
-  const guard: PathGuard = { cwd, trusted, announce };
+  // The user's pin of the agent file, from the user's own configuration or environment (never from the repository):
+  // the file is hashed where it is used, each time, so an edit that keeps its size and time cannot slip through.
+  const pin = (process.env.KCP_AGENT_SHA256 ?? user.agentSha256)?.trim().toLowerCase();
+  const acceptByPin = (path: string): boolean => {
+    if (pin === undefined) return true;
+    const once = (key: string, message: string) => {
+      if (announcedUntrusted.has(key)) return;
+      announcedUntrusted.add(key);
+      notify(message);
+    };
+    if (!/^[0-9a-f]{64}$/.test(pin)) {
+      once("pin:invalid", "pi-kcp: agentSha256 (or KCP_AGENT_SHA256) is not a sha-256, 64 hexadecimal digits; no kcp-agent is used until it is fixed.");
+      return false;
+    }
+    let actual: string;
+    try {
+      actual = createHash("sha256").update(readFileSync(path)).digest("hex");
+    } catch (error) {
+      once(`pin:unreadable:${path}`, `pi-kcp: could not read ${path} to check its sha-256 (${error instanceof Error ? error.message : String(error)}); it is not used.`);
+      return false;
+    }
+    if (actual === pin) return true;
+    once(
+      `pin:${path}:${actual}`,
+      `pi-kcp: the kcp-agent at ${path} has sha-256 ${actual}, not the ${pin} you pinned; it is not used. The pin covers this file only, not what it loads. Update agentSha256 (or KCP_AGENT_SHA256) if you changed the agent on purpose.`,
+    );
+    return false;
+  };
+  const guard: PathGuard = { cwd, trusted, announce, accept: acceptByPin };
 
   if (!trusted) {
     const skipped: string[] = [];
@@ -646,13 +837,14 @@ export async function findAgentInvocation(
     }
     try {
       await access(candidate, constants.R_OK);
+      if (!acceptByPin(candidate)) continue;
       return agentInvocationForPath(candidate);
     } catch {
       // Try the next configured or known installation location.
     }
   }
 
-  // PATH fallback: not covered by the trust gate (see the proposal discussion, gap (c)).
+  // PATH fallback: a hit inside the project root goes through the same trust gate as the repo-local candidates (#90, #91).
   return commandInvocation(pi, "kcp-agent", guard);
 }
 
@@ -868,7 +1060,7 @@ export default function register(pi: ExtensionAPI, options: RegisterOptions = {}
   // mutate: config-pin
   let pinnedSessionId: string | undefined;
   const pinned = new Map<string, Promise<LoadedConfig>>();
-  const pinnedConfig = (ctx: { cwd: string; sessionManager?: { getSessionId?: () => string } }): Promise<LoadedConfig> => {
+  const pinnedConfig = (ctx: Parameters<typeof show>[0] & { cwd: string; sessionManager?: { getSessionId?: () => string } }): Promise<LoadedConfig> => {
     const sessionId = ctx.sessionManager?.getSessionId?.() ?? "";
     if (sessionId !== pinnedSessionId) {
       pinned.clear();
@@ -879,6 +1071,10 @@ export default function register(pi: ExtensionAPI, options: RegisterOptions = {}
     if (!entry) {
       entry = loadConfig(ctx.cwd);
       pinned.set(key, entry);
+      // How the repository's file was treated is said once, when the config is pinned.
+      void entry.then((loaded) => {
+        for (const notice of loaded.notices ?? []) show(ctx, notice, "warning");
+      });
     }
     return entry;
   };
@@ -1020,7 +1216,7 @@ export default function register(pi: ExtensionAPI, options: RegisterOptions = {}
 
         if (arg === "status" || arg === "") {
           const effective = governOverride ?? configured;
-          const via = governOverride === undefined ? "from .pi/kcp.json" : "session override";
+          const via = governOverride === undefined ? "from configuration" : "session override";
           show(
             ctx,
             `pi-kcp governance: ${effective} (${via})\n` +

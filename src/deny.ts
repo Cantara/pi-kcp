@@ -94,6 +94,24 @@ export function parseDenyScope(actionScope: unknown): DenyScope | undefined {
   return deny;
 }
 
+/**
+ * The `deny` dimensions that are declared but are not an array of non-empty strings (a
+ * `deny` that is not a mapping counts as all three). The allow side fails closed on the same
+ * shapes; a deny that cannot be read must not be treated as one that refuses nothing.
+ */
+export function malformedDenyDimensions(actionScope: unknown): DenyDimension[] {
+  if (!actionScope || typeof actionScope !== "object") return [];
+  const raw = (actionScope as { deny?: unknown }).deny;
+  if (raw === undefined || raw === null) return [];
+  const dims: DenyDimension[] = ["tools", "paths", "capabilities"];
+  if (typeof raw !== "object" || Array.isArray(raw)) return dims;
+  const r = raw as Record<string, unknown>;
+  return dims.filter((dim) => {
+    const v = r[dim];
+    return v !== undefined && (!Array.isArray(v) || v.some((s) => typeof s !== "string" || s.trim() === ""));
+  });
+}
+
 /** A target with a URL scheme (`http://`, `https://`, …) is matched by raw prefix. */
 function isUrl(target: string): boolean {
   return /^[a-z][a-z0-9+.-]*:\/\//i.test(target);

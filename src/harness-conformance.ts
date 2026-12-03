@@ -28,8 +28,8 @@
  *   JSON, a CLI-backed resolver can replace the direct read behind this same interface.
  */
 
-import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { readFile, realpath } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { load as loadYaml } from "js-yaml";
 import {
   checkConformance as harnessCheckConformance,
@@ -43,7 +43,7 @@ import type {
   ConformanceResult,
   ObservedAction,
 } from "./conformance.js";
-import { evaluateEffectiveDeny, parseDenyScope, prohibitedAttempt } from "./deny.js";
+import { evaluateEffectiveDeny, malformedDenyDimensions, parseDenyScope, prohibitedAttempt } from "./deny.js";
 import { detectAgentSkillLoad } from "./skill-detection.js";
 import type { SkillSelected } from "./skill-detection.js";
 
@@ -57,6 +57,12 @@ export interface ScopeResolver {
    * (unknown skill, no `action_scope`, unreadable manifest) — the checker then fail-closes.
    */
   resolve(skill: SkillSelected, ctx: ConformanceContext): Promise<ActionScope | undefined>;
+  /**
+   * Optional: confirm a detected `SKILL.md` read is the file of a registered skill unit.
+   * Returns the selection named after that unit, or `undefined` when no unit is registered
+   * at that path. A resolver that omits it accepts every detected read.
+   */
+  resolveSkillRead?(skill: SkillSelected, ctx: ConformanceContext): Promise<SkillSelected | undefined>;
 }
 
 export interface HarnessConformanceOptions {
@@ -102,7 +108,9 @@ export function toHarnessAction(action: ObservedAction): HarnessObservedAction {
   const paths = new Set(collectStrings(action.input, PI_PATH_KEYS));
   const urls = new Set(collectStrings(action.input, PI_URL_KEYS));
 
-  const extracted = extractTargets(action.toolName, action.input);
+  // The harness keys its bash extractor on the capitalized Claude Code name; pi's tool is `bash`.
+  const extractName = action.toolName.toLowerCase() === "bash" ? "Bash" : action.toolName;
+  const extracted = extractTargets(extractName, action.input);
   for (const path of extracted.paths) paths.add(path);
   for (const url of extracted.urls) urls.add(url);
 
@@ -131,11 +139,81 @@ function normalizeUnitPath(path: string): string {
   return path.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/^\.\//, "");
 }
 
-/** Loose path overlap — mirrors the harness governor's skill/unit path matching. */
+/** Path overlap at a directory boundary: equal, or the target ends with the unit's whole path. */
 function pathOverlaps(target: string, unitPath: string): boolean {
   const a = normalizeUnitPath(target);
   const b = normalizeUnitPath(unitPath);
-  return a === b || a.endsWith(`/${b}`) || a.endsWith(b) || b.endsWith(`/${a}`);
+  return a === b || a.endsWith(`/${b}`);
+}
+
+/**
+ * Why a scope cannot bound this (non-purchase) action, or undefined when it can. pi-kcp observes tools and paths; it
+ * asserts no capability, and spend limits apply to purchases only. So a scope that declares only capabilities and/or
+ * spend, or an allow-list that is an empty list, would otherwise admit every action; it admits none instead.
+ */
+function unenforceableScope(scope: ActionScope | undefined, action: HarnessObservedAction): string | undefined {
+  if (!scope || action.purchase) return undefined;
+  const filled = (v: unknown): boolean => Array.isArray(v) && v.length > 0;
+  const empty = (v: unknown): boolean => Array.isArray(v) && v.length === 0;
+  if (empty(scope.tools) || empty(scope.paths)) return "action_scope.tools or action_scope.paths is an empty list: nothing is allowed under it";
+  if ((scope.capabilities !== undefined || scope.spend !== undefined) && !filled(scope.tools) && !filled(scope.paths)) {
+    return "action_scope declares only capabilities and/or spend, which bound no tool call or path pi-kcp observes";
+  }
+  return undefined;
+}
+
+/**
+ * Resolve symlinks in a path. When the target does not exist yet, the nearest existing
+ * parent is resolved and the missing tail is appended, so a not-yet-created file is judged
+ * by where it would really land.
+ */
+export async function realPathLoose(path: string): Promise<string> {
+  const abs = resolve(path);
+  const tail: string[] = [];
+  let current = abs;
+  for (;;) {
+    try {
+      return join(await realpath(current), ...[...tail].reverse());
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return abs;
+      tail.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+/** A target with a URL scheme is not a filesystem path. */
+function isUrlTarget(target: string): boolean {
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(target);
+}
+
+/** Whether a `relative()` result stays inside its base directory. */
+function isInside(rel: string): boolean {
+  return rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel);
+}
+
+/**
+ * Add the real-path spelling of every filesystem target that reaches its location through a
+ * symlink, so the scope is judged on where the action really lands and not only on how the
+ * path is written. The real path is expressed relative to the real project root when inside
+ * it. The original spelling stays in the list, so an allow needs both to be in scope and a
+ * deny matches either.
+ */
+async function withRealPaths(action: HarnessObservedAction, cwd: string): Promise<HarnessObservedAction> {
+  if (!action.paths || action.paths.length === 0) return action;
+  const realCwd = await realPathLoose(cwd);
+  const paths = [...action.paths];
+  for (const target of action.paths) {
+    if (isUrlTarget(target)) continue;
+    const abs = resolve(cwd, target);
+    const real = await realPathLoose(abs);
+    const rel = relative(cwd, abs);
+    if (real === (isInside(rel) ? resolve(realCwd, rel) : abs)) continue;
+    const realRel = relative(realCwd, real);
+    paths.push(isInside(realRel) ? realRel : real);
+  }
+  return { ...action, paths };
 }
 
 /**
@@ -168,6 +246,26 @@ export class ManifestScopeResolver implements ScopeResolver {
     const units = Array.isArray(parsed?.units) ? (parsed.units as ManifestUnit[]) : [];
     const unit = matchSkillUnit(units, skill);
     return unit?.action_scope;
+  }
+
+  /**
+   * A `SKILL.md` read selects a skill only when its real path is the real path of a registered
+   * `kind: skill` unit's `path` in the manifest. The selection is then named after that unit.
+   */
+  async resolveSkillRead(skill: SkillSelected, ctx: ConformanceContext): Promise<SkillSelected | undefined> {
+    let units: ManifestUnit[];
+    try {
+      const parsed = loadYaml(await readFile(resolve(ctx.cwd, this.manifestName), "utf8")) as ParsedManifest | undefined;
+      units = Array.isArray(parsed?.units) ? (parsed.units as ManifestUnit[]) : [];
+    } catch {
+      return undefined;
+    }
+    const target = await realPathLoose(resolve(ctx.cwd, skill.skillPath));
+    for (const unit of units) {
+      if (unit.kind !== "skill" || typeof unit.id !== "string" || typeof unit.path !== "string") continue;
+      if ((await realPathLoose(resolve(ctx.cwd, unit.path))) === target) return { ...skill, skillName: unit.id };
+    }
+    return undefined;
   }
 }
 
@@ -210,7 +308,8 @@ export class HarnessConformanceChecker implements ConformanceChecker {
       // start a skill by reading it — only `/skill:` would ever work. Defer to the
       // planner's own admission (`GovernedLoop.noteSkillSelected`/`adjudicateSkill`)
       // instead of judging it by conformance, same as a skill already in force still is.
-      if (detectAgentSkillLoad(action.toolName, action.input)) {
+      const bootstrap = detectAgentSkillLoad(action.toolName, action.input);
+      if (bootstrap && (await this.resolveSkillRead(bootstrap, ctx))) {
         return {
           conformant: true,
           reason: "bootstrap SKILL.md read with no active skill — admitted via planner selection, not conformance (requireActiveSkill)",
@@ -224,22 +323,40 @@ export class HarnessConformanceChecker implements ConformanceChecker {
     }
 
     const scope = await this.resolveScopeCached(skill, ctx);
-    const harnessAction = toHarnessAction(action);
+    const harnessAction = await withRealPaths(toHarnessAction(action), ctx.cwd);
 
     // Deny-first (RFC-0029 / KCP 0.31): a requested tool/path/capability that matches the
     // scope's negative-space `deny` sibling is REFUSED, and this refusal OVERRIDES any allow
     // (and any grant) — it is evaluated before the allowlist adjudication and fails closed,
     // naming the deny as the binding source. Per RFC-0030 (KCP 0.32) the refusal is FINAL:
     // it travels with the notify-only prohibited-attempt event, which no approval enacts.
+    const malformedDeny = malformedDenyDimensions(scope);
+    if (malformedDeny.length > 0) {
+      return {
+        conformant: false,
+        reason: `action_scope.deny.${malformedDeny.join(", ")} is malformed (must be an array of non-empty strings) — fail-closed; action "${action.toolName}" is held for review`,
+      };
+    }
     const denial = evaluateEffectiveDeny(
       [{ id: `skill:${skill.skillName}`, deny: parseDenyScope(scope) }],
       harnessAction,
     );
     if (denial) return { conformant: false, reason: denial.reason, prohibited: prohibitedAttempt(denial) };
 
+    const inert = unenforceableScope(scope, harnessAction);
+    if (inert) return { conformant: false, reason: `${inert} — fail-closed; action "${action.toolName}" is held for review` };
+
     // An unresolved scope becomes `{}`; the harness fail-closes on a scope that declares nothing.
     const verdict = this.adjudicate(harnessAction, scope ?? {});
     return { conformant: verdict.passed, reason: verdict.reason };
+  }
+
+  /**
+   * Confirm a detected `SKILL.md` read against the resolver. A resolver that cannot say which
+   * paths are registered skills accepts the read as-is.
+   */
+  async resolveSkillRead(skill: SkillSelected, ctx: ConformanceContext): Promise<SkillSelected | undefined> {
+    return this.resolver.resolveSkillRead ? this.resolver.resolveSkillRead(skill, ctx) : skill;
   }
 
   private async resolveScopeCached(skill: SkillSelected, ctx: ConformanceContext): Promise<ActionScope | undefined> {
