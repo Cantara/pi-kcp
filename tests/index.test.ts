@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   agentInvocationForPath,
@@ -199,7 +199,9 @@ describe("findAgentInvocation — local node_modules/.bin resolution", () => {
     try {
       const configuredPath = join(root, "node_modules", "kcp-agent-stub.js");
       const invocation = await findAgentInvocation(explodingPi, root, { ...baseConfig, agentCli: configuredPath });
-      expect(invocation?.command).toBe("node");
+      // a `.js` agent runs under an absolute node path resolved outside the project, not a bare PATH lookup
+      expect(isAbsolute(invocation?.command ?? "")).toBe(true);
+      expect(basename(invocation?.command ?? "")).toBe("node");
       expect(invocation?.args).toEqual([configuredPath]);
     } finally {
       cleanup();

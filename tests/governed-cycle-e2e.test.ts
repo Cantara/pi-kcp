@@ -78,11 +78,17 @@ describe("the governed cycle, end to end", () => {
   let onDir = "";
   let offDir = "";
 
+  // A repository's own "governance: off" applies only to a trusted project; this suite is about the cycle, not trust.
+  let savedTrust: string | undefined;
   beforeAll(async () => {
+    savedTrust = process.env.KCP_TRUST_LOCAL_AGENT;
+    process.env.KCP_TRUST_LOCAL_AGENT = "1";
     onDir = await fixture({ enabled: true, governance: "full" });
     offDir = await fixture({ enabled: true, governance: "off" });
   });
   afterAll(async () => {
+    if (savedTrust === undefined) delete process.env.KCP_TRUST_LOCAL_AGENT;
+    else process.env.KCP_TRUST_LOCAL_AGENT = savedTrust;
     await rm(onDir, { recursive: true, force: true });
     await rm(offDir, { recursive: true, force: true });
   });

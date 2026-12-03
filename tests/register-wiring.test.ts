@@ -41,7 +41,7 @@ class FakePi {
   }
   async exec(command: string, args: string[]): Promise<ExecResult> {
     this.execCalls.push({ command, args });
-    if (command === "which") {
+    if (command.split("/").pop() === "which") { // run by its absolute system path
       return { stdout: "/usr/local/bin/kcp-agent", stderr: "", code: 0, killed: false };
     }
     // kcp-agent plan invocation → return valid plan JSON.

@@ -1,8 +1,48 @@
 # Release notes
 
-## Unreleased
+## 0.15.0 — a repository can no longer lower your governance or choose where your prompts go — 2026-12-03
 
-- The `PATH` fallback for `kcp-agent` no longer bypasses the trust gate (#90): a `which` hit whose real path is inside the project root is treated as repo-local, skipped with the once-per-session notice unless trusted (`KCP_TRUST_LOCAL_AGENT=1` or user-level config). Hits outside the project root are unchanged.
+A minor release: two kinds of behaviour change, listed first, then what is new and what is fixed.
+
+**Upgrade notes (behaviour changes)**
+
+- A repository's `.pi/kcp.json` is applied on top of your own `~/.pi/kcp.json`. For a project you have not trusted
+  (`KCP_TRUST_LOCAL_AGENT=1`, `trustLocalAgent`, or its path in `trustedProjects`), its `memoryUrl` is ignored and a
+  governance mode below yours is ignored, each with a notice. A trusted project is applied in full, as before.
+- An invalid or unreadable `.pi/kcp.json` leaves your settings in force; it no longer turns governance off.
+- An agent's read selects a skill only when the file is the `SKILL.md` of a unit registered in the manifest. Without a
+  matching `knowledge.yaml`, the agent's own skill reads no longer scope the prompt; `/skill:<name>` still does.
+- A skill you chose that the planner refuses now holds every action until the next prompt; it used to be dropped.
+- An `action_scope` with only `capabilities` and/or `spend`, or with an empty `tools` or `paths` list, refuses every
+  non-purchase tool call. List the tools it needs under `tools`.
+
+**New**
+
+- `~/.pi/kcp.json` accepts `enabled`, `governance` and `memoryUrl`: your baseline for every project.
+- `agentSha256` in `~/.pi/kcp.json`, or `KCP_AGENT_SHA256`: the kcp-agent file is hashed on every lookup and used only
+  while it matches. It covers the file that is run, not what it loads. Compute it with `sha256sum`.
+
+**Fixed**
+
+- The `which kcp-agent` / `PATH` fallback is inside the trust gate (#90, #91), and containment of a hit in the project
+  is judged by path segment, against the session's working directory, with the project root fixed at first use.
+- `which` and `node` are run by absolute path, so a file of that name in a project directory on `PATH` is not run.
+- Path scopes apply to `bash` under either spelling of its name and are judged on real paths, so a symlink cannot lead
+  out of an allowed directory.
+- A malformed `deny` refuses the action instead of being dropped.
+- `.pi/kcp.json` is read as a bounded regular file (64 KiB); a FIFO or a device behind a symlink no longer blocks the
+  session.
+- The memory server's redirects are not followed.
+- Stale compiled tests under `dist/` no longer run, `build` removes `dist` first, and the config-pin defaults test no
+  longer depends on a kcp-memory daemon on port 7735 (#92).
+
+**Not covered**
+
+- A run started inside `agent_settled` inherits the previous prompt's skill for its whole run (#80); it needs a run id
+  from Pi.
+- A full-mode turn in which the planner never ran is still reported as governed.
+- No integrity check of what a pinned agent loads, and a `.git` that exists before the first lookup still counts as
+  the project root.
 
 ## 0.14.0 — a skill holds for the whole prompt, and a repository can no longer choose the governance agent — 2026-11-21
 

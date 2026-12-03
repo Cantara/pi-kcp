@@ -240,6 +240,28 @@ automatic behavior and is reported by `/kcp health`.
 - `agentCli` — explicit kcp-agent CLI path or command. Discovery also checks
   `KCP_AGENT_CLI`, known Homebrew/npm install locations, and `kcp-agent` on `PATH`.
 
+### Your settings, and a repository's
+
+`~/.pi/kcp.json` (your own file; a repository cannot write it) may set `enabled`, `governance` and `memoryUrl`.
+These are the baseline, and a repository's `.pi/kcp.json` is applied on top of them:
+
+- **Trusted project** (`KCP_TRUST_LOCAL_AGENT=1`, `"trustLocalAgent": true`, or the project's real path in
+  `"trustedProjects"`): the repository's file is applied in full.
+- **Any other project:** the repository can ask for more governance than your baseline but not less, and its
+  `memoryUrl` is ignored, because recall sends the text of your prompt there. Each ignored value is reported once
+  when the session starts, with how to trust the project.
+- A `.pi/kcp.json` that is invalid, unreadable, not a regular file or larger than 64 KiB is reported and leaves
+  your baseline in force; it does not turn governance off.
+
+### Pinning the kcp-agent file
+
+`"agentSha256"` in `~/.pi/kcp.json`, or `KCP_AGENT_SHA256`, is the sha-256 of the kcp-agent file you intend to run
+(`sha256sum /path/to/kcp-agent/dist/cli.js`). When it is set, each candidate agent is hashed where it is used, on
+every lookup, and used only while the hash matches; otherwise it is skipped with a notice naming its path and the
+hash it has, and the next candidate is tried. A malformed pin refuses every agent. The pin covers the file that is
+run (for a `.js` agent, the entry file), not the modules it loads, and it is read only from your file or your
+environment.
+
 ### Changing mode mid-session
 
 `/kcp govern <full|tool|off>` changes the mode for the session without editing
