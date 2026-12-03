@@ -11,12 +11,12 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "pr-eval": "bun scripts/pr-eval.ts",
     "smoke": "./scripts/smoke-extension.sh",
     "validate-install": "bun scripts/validate-install.ts",
     "typecheck": "tsc --noEmit",
-    "test": "bun test tests"
+    "test": "bun test"
   },
   "pi": {
     "extensions": [
