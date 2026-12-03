@@ -4,9 +4,9 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { BeforeAgentStartCustomEvent, ExtensionAPI, SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 import { type GovernanceDecision, GovernedLoop } from "./governed-loop.js";
-import { missingStages, type GateFailurePosture, type GovernanceMode, TOOL_STAGES, type TurnRecord, ungovernedReason } from "./runtime.js";
+import { missingStages, type GateFailurePosture, type GovernanceMode, type Stage, TOOL_STAGES, type TurnRecord, ungovernedReason, withoutPending } from "./runtime.js";
 import { digest } from "./evidence.js";
-import { parseTrace } from "./skill-gate.js";
+import { parseTrace, type TracedUnit } from "./skill-gate.js";
 import type { SkillSelected } from "./skill-detection.js";
 import { type ConformanceChecker } from "./conformance.js";
 import { HarnessConformanceChecker } from "./harness-conformance.js";
@@ -57,10 +57,10 @@ export type {
   PaymentGovernFn,
   PaymentGovernanceDecision,
 } from "./wallet.js";
-export { ALL_STAGES, TOOL_STAGES, expectedStagesFor, isGoverned, missingStages, erroredStages, violatedStages, ungovernedReason } from "./runtime.js";
+export { ALL_STAGES, TOOL_STAGES, PROMPT_END_STAGES, expectedStagesFor, isGoverned, missingStages, erroredStages, violatedStages, ungovernedReason, withoutPending } from "./runtime.js";
 export { TURN_HISTORY_LIMIT } from "./governed-loop.js";
 export { canonicalJson, digest } from "./evidence.js";
-export { admitSkill, findTracedUnit, parseTrace } from "./skill-gate.js";
+export { admitSkill, findTracedUnit, parseTrace, TraceUnreadableError, TRACE_UNREADABLE_REASON } from "./skill-gate.js";
 export type { GateVerdict, SkillAdmission, TracedUnit } from "./skill-gate.js";
 // §3.13 runtime grant_ceiling MIN authority gate (Gap 1).
 export { resolveEffectiveAuthority, authorityGate } from "./authority.js";
@@ -1094,7 +1094,8 @@ type SkillTraceResult = { readonly trace: string } | { readonly unavailable: str
  * predates `--trace`. Neither is a broken gate, so neither throws; but in both no skill was
  * adjudicated, and `full` mode promises that one is, so the plan stage records the turn as
  * not gated and the turn reads ungoverned (see `planNotGated` in runtime.ts). A *present*
- * agent that fails is a real error and is allowed to throw.
+ * agent that fails is a real error and is allowed to throw; so is a present agent whose
+ * output is not a trace, which the plan stage finds when it reads this result.
  */
 async function runSkillTrace(
   pi: ExtensionAPI,
@@ -1171,11 +1172,16 @@ function announceUngoverned(pi: ExtensionAPI, record: TurnRecord, reason: string
  * Render one turn's spine for reading. Digests are truncated — they are here to be
  * compared, and a mismatch is legible long before 64 hex characters.
  */
-function renderTurnRecord(record: TurnRecord): string {
-  const reason = ungovernedReason(record);
+function renderTurnRecord(record: TurnRecord, pending: readonly Stage[] = []): string {
+  // While the prompt is still running its first round has stages that are not due yet. They are named as such: the round is not called governed before they
+  // have reported, and their absence is not called a failure before they could have.
+  const reason = ungovernedReason(withoutPending(record, pending));
+  const toCome = pending.length > 0 ? `${pending.join(", ")} not recorded yet (recorded when the run ends)` : "";
   const head = reason
-    ? `turn ${record.turnIndex} — UNGOVERNED: ${reason}`
-    : `turn ${record.turnIndex} — governed`;
+    ? `turn ${record.turnIndex} — UNGOVERNED: ${reason}${toCome ? `; ${toCome}` : ""}`
+    : toCome
+      ? `turn ${record.turnIndex} — PENDING: ${toCome}`
+      : `turn ${record.turnIndex} — governed`;
 
   const lines = record.decisions.map((d) => {
     const detail = d.detail ?? {};
@@ -1378,7 +1384,7 @@ export default function register(pi: ExtensionAPI, options: RegisterOptions = {}
           return;
         }
         const count = Math.max(1, Math.min(Number(rest[0]) || 1, turns.length));
-        show(ctx, turns.slice(-count).map(renderTurnRecord).join("\n\n"));
+        show(ctx, turns.slice(-count).map((record) => renderTurnRecord(record, loop.pendingStages(record))).join("\n\n"));
         return;
       }
 
@@ -1566,7 +1572,16 @@ export default function register(pi: ExtensionAPI, options: RegisterOptions = {}
         return { status: "skipped", reason: result.unavailable, detail: { ...detail, gated: false } };
       }
 
-      const units = parseTrace(result.trace);
+      // The planner answered. Output that is not a trace is a broken gate, not an absent
+      // one, and not an empty manifest either: the stage throws, the ledger records it
+      // `errored` with the reason, and the turn reads ungoverned. No verdict is installed.
+      let units: TracedUnit[];
+      try {
+        units = parseTrace(result.trace);
+      } catch (error) {
+        loop.setTraceUnreadable(error instanceof Error ? error.message : String(error));
+        throw error;
+      }
       const revoked = loop.setTracedUnits(units);
       return {
         detail: {
@@ -1612,10 +1627,26 @@ export default function register(pi: ExtensionAPI, options: RegisterOptions = {}
   pi.on("tool_call", async (event, ctx) => {
     const input = event.input as Record<string, unknown>;
     let decision: GovernanceDecision = { block: false };
+    // Fail-closed posture. Once a stage has errored, or an approval was not honoured, in this PROMPT, the runtime
+    // cannot establish what is authorized, so under `block` it authorizes nothing further: every later tool call
+    // of the prompt is refused, in whatever round (Pi starts a new round after each tool call). `tool_call` is the
+    // only refusal Pi actually honours, which is why enforcement lives here and not at the stage that broke. The
+    // rule is the same in every governance mode; the modes differ only in which stages exist to fail.
+    const failClosedReason = (): string | undefined => {
+      const failure = posture === "block" ? loop.gateFailure() : undefined;
+      if (!failure) return undefined;
+      const what = failure.status === "violated" ? "an approval was not honoured" : "its gate errored";
+      return (
+        `governance could not be established for this prompt (${failure.stage} stage: ${what}); ` +
+        'tool calls are refused until the next prompt, fail-closed by gateFailurePosture: "block"'
+      );
+    };
     // The approve stage. Recorded through the ledger so a broken gate is a fact rather
     // than a swallowed exception; `evaluateToolCall` itself still decides.
     await loop.stage("approve", async () => {
-      decision = await loop.evaluateToolCall(event.toolName, input, { cwd: ctx.cwd }, getCommands());
+      // Decided before the call is evaluated, and handed in, so that a call refused by the posture takes no
+      // effect: it selects no skill (a `SKILL.md` read) and settles no purchase.
+      decision = await loop.evaluateToolCall(event.toolName, input, { cwd: ctx.cwd }, getCommands(), failClosedReason());
       // The digest of what was actually on the table when the gate decided. Pi invites
       // later extensions to mutate `event.input` in place, so this is the only record of
       // what the approval referred to.
@@ -1634,18 +1665,9 @@ export default function register(pi: ExtensionAPI, options: RegisterOptions = {}
       return { detail };
     });
 
-    // Fail-closed posture. If a stage has errored this turn, the runtime cannot establish
-    // what is authorized — so under `block` it authorizes nothing further. `tool_call` is
-    // the only refusal Pi actually honours, which is why enforcement lives here and not at
-    // the stage that broke.
-    if (!decision.block && posture === "block" && !loop.gateHealthy()) {
-      decision = {
-        block: true,
-        reason:
-          "governance could not be established for this turn (a stage gate errored); " +
-          'fail-closed by gateFailurePosture: "block"',
-      };
-    }
+    // Asked again after the stage: the approve stage of this very call may be the one that just errored.
+    const failClosed = decision.block ? undefined : failClosedReason();
+    if (failClosed !== undefined) decision = { block: true, reason: failClosed };
 
     return decision.block ? { block: true, reason: decision.reason } : undefined;
   });
@@ -1695,14 +1717,20 @@ function registerGovernedCycle(
   // NOT the prompt boundary (ref #71, #68): Pi may retry, compact, or run a queued
   // continuation after `agent_end` with no new `input` in between — the prompt-scoped skill
   // slot must survive that, so nothing is cleared here.
+  //
+  // `agent_end` is also where these two stages can no longer arrive, so it is where the prompt's first round is judged for them (`closePromptStages`): a round
+  // that closed with nothing wrong was not announced at `turn_end`, and is announced here if either stage broke or did not report. Called in every mode: when
+  // nothing is owed it does nothing.
   pi.on("agent_end", async (event) => {
-    if (!full()) return undefined;
-    await loop.recordLateStage("synthesize", async () => ({
-      detail: { owner: "provider", messages: event.messages.length },
-    }));
-    await loop.recordLateStage("ground", async () => ({
-      detail: { messages: event.messages.length },
-    }));
+    if (full()) {
+      await loop.recordLateStage("synthesize", async () => ({
+        detail: { owner: "provider", messages: event.messages.length },
+      }));
+      await loop.recordLateStage("ground", async () => ({
+        detail: { messages: event.messages.length },
+      }));
+    }
+    loop.closePromptStages();
     return undefined;
   });
 

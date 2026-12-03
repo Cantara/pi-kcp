@@ -35,10 +35,16 @@ describe("reading the planner's trace", () => {
     expect(units[0]!.gates[0]).toMatchObject({ gate: "audience", passed: true });
   });
 
-  it("survives output that is not a trace", () => {
-    expect(parseTrace("{}")).toEqual([]);
-    expect(parseTrace("not json")).toEqual([]);
-    expect(parseTrace(JSON.stringify({ units: "nope" }))).toEqual([]);
+  // Output that is not a trace is an error, not a trace with no units: no verdict can be
+  // taken from it (tests/trace-unreadable.test.ts has the full rule).
+  it("throws for output that is not a trace", () => {
+    expect(() => parseTrace("{}")).toThrow("the planner's output could not be read as a trace: it has no `units`");
+    expect(() => parseTrace("not json")).toThrow("the planner's output could not be read as a trace: it is not JSON");
+    expect(() => parseTrace(JSON.stringify({ units: "nope" }))).toThrow("the planner's output could not be read as a trace: `units` is a JSON string, not an array");
+  });
+
+  it("reads a trace with no units as no units", () => {
+    expect(parseTrace(JSON.stringify({ units: [] }))).toEqual([]);
   });
 
   it("finds a unit by id, then by path overlap", () => {

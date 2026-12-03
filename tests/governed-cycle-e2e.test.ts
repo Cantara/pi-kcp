@@ -8,7 +8,7 @@ import { join } from "node:path";
 import type { ExtensionAPI, ExecResult, SlashCommandInfo } from "@earendil-works/pi-coding-agent";
 
 import register, { passThroughChecker, type KcpConfig, type ProhibitedAttempt } from "../src/index.js";
-import { ALL_STAGES, type TurnRecord } from "../src/runtime.js";
+import { ALL_STAGES, type TurnRecord, ungovernedReason } from "../src/runtime.js";
 import { GovernedLoop } from "../src/governed-loop.js";
 import { plannerExec } from "./fixtures/planner-stub.js";
 
@@ -156,15 +156,27 @@ describe("the governed cycle, end to end", () => {
     );
     await pi.fire("turn_end", { turnIndex: 1, message: {}, toolResults: [] }, onDir);
 
+    // The round closed without `load`: that is known now, and reported now. `synthesize` and `ground` are recorded when the run ends, which has not
+    // happened yet, so they are not part of the complaint at this point.
     expect(ungoverned).toHaveLength(1);
-    const [, reason] = ungoverned[0]!;
+    const [announced, reason] = ungoverned[0]!;
     expect(reason).toMatch(/never reached/);
-    for (const stage of ["load", "synthesize", "ground"]) {
-      expect(reason).toContain(stage);
-    }
+    expect(reason).toContain("load");
+    expect(reason).not.toContain("synthesize");
+    expect(reason).not.toContain("ground");
     // approve/act are conditional on a tool being used — closed out as skipped at
     // turn_end, so they are not part of the complaint.
     expect(reason).not.toContain("approve");
+
+    // The prompt ends with no `agent_end`. The turn was already reported once and is not reported again; its record names every stage that never reported.
+    await pi.fire("agent_settled", {}, onDir);
+    expect(ungoverned).toHaveLength(1);
+    const whole = ungovernedReason(announced);
+    expect(whole).toMatch(/never reached/);
+    for (const stage of ["load", "synthesize", "ground"]) {
+      expect(whole).toContain(stage);
+    }
+    expect(whole).not.toContain("approve");
   });
 
   it("records a blocked tool call as the approve stage refusing", async () => {

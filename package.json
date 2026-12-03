@@ -1,6 +1,6 @@
 {
   "name": "@cantara/pi-kcp",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "description": "Open-source KCP ergonomics for the Pi coding-agent harness",
   "type": "module",
   "license": "Apache-2.0",
@@ -29,6 +29,14 @@
   "dependencies": {
     "js-yaml": "^4.1.0",
     "kcp-harness": "^0.11.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": ">=0.87.0"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@earendil-works/pi-ai": "1.8.0",

@@ -41,34 +41,84 @@ export interface SkillAdmission {
   readonly failedGates: readonly string[];
 }
 
+/** How every unreadable-trace reason starts; the cause follows after a colon. */
+export const TRACE_UNREADABLE_REASON = "the planner's output could not be read as a trace";
+
 /**
- * Read the units out of `plan --trace --json`. Anything that is not a trace yields no
- * units, which admits everything — a malformed trace must not silently refuse work.
+ * The planner answered, and what it printed is not a trace. Thrown by {@link parseTrace};
+ * inside the plan stage the ledger's catch turns it into an `errored` decision, the same as
+ * any other failure of an agent that is present.
+ */
+export class TraceUnreadableError extends Error {
+  constructor(readonly why: string) {
+    super(`${TRACE_UNREADABLE_REASON}: ${why}`);
+    this.name = "TraceUnreadableError";
+  }
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** What a JSON value is, in words, for the reason. */
+function jsonKind(value: unknown): string {
+  if (value === null) return "JSON null";
+  if (Array.isArray(value)) return "a JSON array";
+  return `a JSON ${typeof value}`;
+}
+
+/**
+ * Read the units out of `plan --trace --json`.
+ *
+ * Two outcomes are kept apart. A trace whose `units` is an empty array is a readable trace
+ * of a manifest that declares no units: it returns `[]`. Output that is not a trace throws
+ * {@link TraceUnreadableError}: not JSON, not a JSON object, `units` missing or not an
+ * array, or a unit entry that cannot be read. No verdict can be taken from such output, so
+ * it must not be mistaken for "no unit was refused".
+ *
+ * A unit entry is readable when it is an object with a string `id`, a string `path` and a
+ * `gates` array whose entries each carry a string `gate` and a boolean `passed`. One
+ * unreadable entry makes the whole trace unreadable: an entry that is dropped could be the
+ * one that refused a skill. `id` and `path` may be empty strings, which is what kcp-agent
+ * prints for a manifest unit that declares none; such a unit matches no skill.
  */
 export function parseTrace(output: string): TracedUnit[] {
+  if (output.trim().length === 0) throw new TraceUnreadableError("it is empty");
+
   let parsed: unknown;
   try {
     parsed = JSON.parse(output);
   } catch {
-    return [];
+    throw new TraceUnreadableError(`it is not JSON (it starts with ${JSON.stringify(output.trim().slice(0, 40))})`);
   }
-  const units = (parsed as { units?: unknown } | null)?.units;
-  if (!Array.isArray(units)) return [];
+  if (!isRecord(parsed)) throw new TraceUnreadableError(`it is ${jsonKind(parsed)}, not a JSON object`);
+  if (!("units" in parsed)) throw new TraceUnreadableError("it has no `units`");
+  const units = parsed.units;
+  if (!Array.isArray(units)) throw new TraceUnreadableError(`\`units\` is ${jsonKind(units)}, not an array`);
 
-  return units.flatMap((raw): TracedUnit[] => {
-    if (!raw || typeof raw !== "object") return [];
-    const unit = raw as Record<string, unknown>;
-    const gates = Array.isArray(unit.gates)
-      ? (unit.gates.filter((g) => g && typeof g === "object") as GateVerdict[])
-      : [];
-    return [
-      {
-        id: typeof unit.id === "string" ? unit.id : "",
-        path: typeof unit.path === "string" ? unit.path : "",
-        outcome: typeof unit.outcome === "string" ? unit.outcome : "",
-        gates,
-      },
-    ];
+  return units.map((unit: unknown, index): TracedUnit => {
+    const where = `units[${index}]`;
+    if (!isRecord(unit)) throw new TraceUnreadableError(`${where} is ${jsonKind(unit)}, not an object`);
+    if (typeof unit.id !== "string") throw new TraceUnreadableError(`${where} has no string \`id\``);
+    if (typeof unit.path !== "string") throw new TraceUnreadableError(`${where} has no string \`path\``);
+    if (!Array.isArray(unit.gates)) throw new TraceUnreadableError(`${where} has no \`gates\` array`);
+
+    const gates = unit.gates.map((gate: unknown, g): GateVerdict => {
+      if (!isRecord(gate) || typeof gate.gate !== "string" || typeof gate.passed !== "boolean") {
+        throw new TraceUnreadableError(`${where}.gates[${g}] is not a verdict (a string \`gate\` and a boolean \`passed\`)`);
+      }
+      return {
+        gate: gate.gate,
+        passed: gate.passed,
+        ...(typeof gate.detail === "string" ? { detail: gate.detail } : {}),
+      };
+    });
+
+    return {
+      id: unit.id,
+      path: unit.path,
+      outcome: typeof unit.outcome === "string" ? unit.outcome : "",
+      gates,
+    };
   });
 }
 

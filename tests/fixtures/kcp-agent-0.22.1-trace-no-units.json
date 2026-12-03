@@ -1,0 +1,129 @@
+{
+  "task": "x",
+  "taskTerms": [],
+  "asOf": "2026-12-03",
+  "capabilities": {
+    "role": "agent",
+    "paymentMethods": [
+      "free"
+    ],
+    "credentials": []
+  },
+  "plan": {
+    "task": "x",
+    "manifest": {
+      "project": "t",
+      "version": "1.0.0",
+      "kcpVersion": "0.14",
+      "source": "/work/knowledge.yaml"
+    },
+    "trust": {
+      "requiresAttestation": false,
+      "agentCanAttest": true,
+      "note": "no manifest-level attestation requirement"
+    },
+    "asOf": "2026-12-03",
+    "options": {
+      "capabilities": {
+        "role": "agent",
+        "paymentMethods": [
+          "free"
+        ],
+        "credentials": []
+      },
+      "maxUnits": 5,
+      "strict": false
+    },
+    "selected": [],
+    "skipped": [],
+    "federation": [],
+    "budget": {
+      "rateTier": "default",
+      "perRequestCosts": [],
+      "note": "all selected units are free to load at the resolved tier."
+    },
+    "context": {
+      "approximate": false,
+      "unmeasured": 0,
+      "note": "no context budget set."
+    },
+    "warnings": [
+      "task produced no search terms after stopword removal"
+    ]
+  },
+  "units": [],
+  "gateSummary": [
+    {
+      "gate": "audience",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "gate": "not_for",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "gate": "temporal",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "gate": "deprecated",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "gate": "supersession",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "gate": "relevance",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "gate": "skill_eligibility",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "gate": "attestation",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "gate": "payment",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "gate": "access",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "gate": "strict",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "gate": "max_units",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "gate": "money_budget",
+      "passed": 0,
+      "failed": 0
+    },
+    {
+      "gate": "context_budget",
+      "passed": 0,
+      "failed": 0
+    }
+  ],
+  "schemaVersion": 1,
+  "kind": "trace"
+}
