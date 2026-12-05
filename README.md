@@ -116,7 +116,8 @@ The health command reports configuration state, kcp-memory availability, and kcp
   --model anthropic/claude-sonnet-4-5 \   # provider/id[:thinking]; Pi's built-in catalogue only (models.json entries do not resolve)
   --signing-key /abs/persona-a.pem \      # PKCS8 ed25519 private key; entries embed the SPKI public key
   --ledger /abs/ledgers/persona-a.jsonl \ # append-only; verify with verifyLedgerFile()
-  [--api-key-env PERSONA_A_KEY]           # default ANTHROPIC_API_KEY; must be set and non-empty (exit 2 otherwise): static API key only
+  [--api-key-env PERSONA_A_KEY]           # default ANTHROPIC_API_KEY; with --auth key (default) it must be set and non-empty (exit 2 otherwise)
+  [--auth key|ambient]                    # ambient: Pi's own env/cloud-profile sources may stand in when the variable is unset
   [--persona <text>|--persona-file <abs>] # replaces Pi's system prompt
   [--grounding <text>|--grounding-file <abs>]  # appended to the system prompt
   [--tools read,grep] [--key-id persona-a] [--timeout-ms 50000]
@@ -139,6 +140,8 @@ Bridge config sketch (every `{param}` follows a literal flag, one argv element e
              "--api-key-env", "PERSONA_A_KEY", "--key-id", "persona-a"],
     "token_env": "PERSONA_A_KEY", "side_effect": "read" } } }
 ```
+
+**`--auth ambient`** (default `key`, which is unchanged: the credential variable is required and its absence is exit 2 before Pi is built). With `ambient`, a turn whose `--api-key-env` variable is unset or blank asks Pi whether it has a credential for the model's provider from its own environment sources (for example `AWS_PROFILE` or AWS access keys for `amazon-bedrock/...`, or `ANTHROPIC_API_KEY` for `anthropic/...`). If it has none, the wrapper exits 2 before any model call. If it has one, the stdout envelope gains `auth: {mode:"ambient", type, source}` naming the route (an env var or profile name, never a secret). A key from `--api-key-env` always wins. `checkAuth` only sees that a variable or file is present, so bad credentials still surface as exit 3. Not covered: stored logins (OAuth, subscriptions) and keyless local models, because the agent dir is a throwaway; and under the bridge, which strips the child environment to `{[token_env]: value}`, ambient sources never reach the child unless the bridge is changed to pass them.
 
 Exit codes: `0` governed, reply on stdout · `1` turn completed but not governed (stderr carries `ungovernedReason`; the lapse is still on the ledger) · `2` usage/config error, nothing ran and nothing was spent (bad argv, unreadable key, credential unset, unknown model, workspace config missing/`governance:"off"`) · `3` the model turn failed (Pi threw, or the assistant stopped with `error`/`aborted`; under `--reply-schema`, also a reply that does not parse as the schema or fails the citation check — the model ran and was paid for, the turn is on the ledger, and only the *answer* is refused) · `4` the ledger could not be written. A failure is always exit≠0 with an empty stdout — never exit 0 with an error object, which the bridge would sign onto its ledger as a genuine answer.
 
