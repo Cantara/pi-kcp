@@ -100,7 +100,8 @@ Verdict:
 ```
 
 > Event order and the model's exact wording vary per run (a real model, not a
-> script) — the run above is one real capture. The block/allow verdicts
+> script) — the run above is one real capture; the provider, model and date of that capture were not
+> recorded (`run.mjs` uses `gpt-4o-mini` when `OPENAI_API_KEY` is set, otherwise `claude-haiku-4-5-20251001`). The block/allow verdicts
 > themselves do not vary: they are the deterministic harness adjudicator's,
 > not the model's.
 
