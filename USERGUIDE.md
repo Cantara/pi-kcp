@@ -203,7 +203,7 @@ pi-kcp never talks to a model. Pi owns the model call; pi-kcp only sees Pi's lif
 ### Credentials
 
 - **Inside Pi:** Pi's own model selection and authentication. pi-kcp adds and checks nothing.
-- **The wrapper (`persona-turn`):** static API key only. It refuses to run when the `--api-key-env` variable is unset or empty (exit 2), and it resolves `--model` against Pi's built-in catalogue with an empty `models.json`. Ambient cloud credentials (for example Bedrock or Vertex), OAuth or subscription logins and keyless local endpoints are **not supported by the wrapper today** (see issue #99).
+- **The wrapper (`persona-turn`):** by default a static API key from `--api-key-env`, which it requires: an unset or empty variable is exit 2, before Pi is built. With `--auth ambient`, Pi's own environment sources (an AWS profile or access keys for Bedrock, the provider's conventional variable such as `ANTHROPIC_API_KEY`) may stand in, and the verdict records which one ran; a turn with no credential from either route is still exit 2 before any model call. It resolves `--model` against Pi's built-in catalogue with an empty `models.json`. OAuth or subscription logins and keyless local endpoints are **not supported by the wrapper today** (see issues #99 and #104). Under the bridge, which passes the child only the token variable, ambient sources are not visible to it.
 
 ### What has been run
 

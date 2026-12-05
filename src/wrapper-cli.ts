@@ -86,19 +86,36 @@ export const USAGE = `usage: pi-kcp-persona-turn --prompt <text> --cwd <abs dir>
                           [--persona <text>] [--persona-file <abs path>]
                           [--grounding <text>] [--grounding-file <abs path>]
                           [--tools <a,b,c>] [--key-id <id>] [--api-key-env <NAME>]
+                          [--auth key|ambient]
                           [--timeout-ms <n>]
                           [--reply-schema deliberate|deliberate-synthesis
                            [--grounding-doc-ids <id,id,…>] [--citation-required]]
 
 One governed pi-kcp turn, bridge-shaped: exactly one JSON object on stdout, exit 0 only when the
-turn was governed and its signed ledger entry was persisted. Never reads stdin. Reads exactly one
-environment variable (--api-key-env, default ${DEFAULT_API_KEY_ENV}).
+turn was governed and its signed ledger entry was persisted. Never reads stdin. By default it reads
+exactly one environment variable (--api-key-env, default ${DEFAULT_API_KEY_ENV}) and refuses to run
+without it.
+
+--auth ambient lets Pi's own credential sources (a cloud profile such as AWS_PROFILE, or the provider's
+conventional environment variable) stand in when that variable is unset; the verdict then carries an
+"auth" object naming the source. A turn with no credential from either route still exits 2 before any
+model call. A key from --api-key-env always wins. Stored logins (OAuth, subscriptions) and keyless
+local models are not covered: the agent dir is a throwaway.
 
 --reply-schema wraps the persona/grounding text in Sunstone Atlas's DELIBERATE_SYSTEM scaffold,
 requires the reply to be its JSON shape ({position, argument, cited_docs, dissent_with,
 confidence[, coverage]}), and refuses (exit 3) a reply that does not parse or that cites a doc id
 not listed in --grounding-doc-ids (bare ids; the model cites them as doc:<id>).
 --citation-required additionally refuses an empty cited_docs.`;
+
+export const AUTH_MODES = ["key", "ambient"] as const;
+export type AuthMode = (typeof AUTH_MODES)[number];
+
+/** Which credential a turn ran with. Present in the verdict only under `--auth ambient`. */
+export interface AuthUsed {
+  type: "api_key" | "oauth";
+  source?: string;
+}
 
 /** Parsed argv — pure data, nothing read from disk yet. */
 export interface WrapperArgs {
@@ -109,6 +126,8 @@ export interface WrapperArgs {
   ledgerPath: string;
   keyId?: string;
   apiKeyEnv: string;
+  /** `--auth`; `key` (default) requires the credential env var, `ambient` also accepts Pi's own sources. */
+  auth: AuthMode;
   persona?: string;
   personaFile?: string;
   grounding?: string;
@@ -143,6 +162,7 @@ const VALUE_FLAGS: Record<string, keyof WrapperArgs> = {
   "--ledger": "ledgerPath",
   "--key-id": "keyId",
   "--api-key-env": "apiKeyEnv",
+  "--auth": "auth",
   "--persona": "persona",
   "--persona-file": "personaFile",
   "--grounding": "grounding",
@@ -209,6 +229,8 @@ export function parseWrapperArgs(argv: readonly string[]): WrapperArgs {
       throw new WrapperUsageError(`--timeout-ms must be an integer ≥ 1000 (got ${JSON.stringify(raw.timeoutMs)})`);
     }
   }
+  const auth = raw.auth ?? "key";
+  if (!(AUTH_MODES as readonly string[]).includes(auth)) throw new WrapperUsageError(`--auth must be one of ${AUTH_MODES.join("|")} (got ${JSON.stringify(auth)})`);
   const apiKeyEnv = raw.apiKeyEnv ?? DEFAULT_API_KEY_ENV;
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(apiKeyEnv)) throw new WrapperUsageError(`--api-key-env is not a valid environment variable name: ${JSON.stringify(apiKeyEnv)}`);
 
@@ -243,6 +265,7 @@ export function parseWrapperArgs(argv: readonly string[]): WrapperArgs {
     ledgerPath: raw.ledgerPath!,
     ...(raw.keyId ? { keyId: raw.keyId } : {}),
     apiKeyEnv,
+    auth: auth as AuthMode,
     ...(raw.persona ? { persona: raw.persona } : {}),
     ...(raw.personaFile ? { personaFile: raw.personaFile } : {}),
     ...(raw.grounding ? { grounding: raw.grounding } : {}),
@@ -260,7 +283,10 @@ export interface DriverInput {
   cwd: string;
   model: string;
   prompt: string;
-  apiKey: string;
+  /** Absent only under `--auth ambient` when the credential env var is unset. */
+  apiKey?: string;
+  /** `--auth ambient` with no key: the driver must confirm Pi has a credential for the model's provider, or refuse (usage error). */
+  ambientAuth?: boolean;
   /** Replaces Pi's default system prompt when set (the persona brief). */
   systemPrompt?: string;
   /** Appended to the system prompt (grounding text for this turn). */
@@ -281,6 +307,8 @@ export interface DriverResult {
   errorMessage?: string;
   /** `provider/id` of the model that actually ran. */
   model: string;
+  /** The credential Pi resolved for an ambient-auth turn (absent when a key was supplied). */
+  auth?: AuthUsed;
 }
 
 /** The seam: run one Pi prompt with the given extension installed and report what came back. */
@@ -323,6 +351,8 @@ export interface PersonaTurnResponse {
     /** SPKI PEM the entries were signed with — what an auditor pins in `verifyLedgerFile`. */
     publicKey: string;
   };
+  /** Only with `--auth ambient`: which credential route the turn ran with. Never the credential itself. */
+  auth?: { mode: "ambient" } & AuthUsed;
   /** Only with `--reply-schema`: which schema the fields below were parsed and checked against. */
   replySchema?: ReplySchema;
   position?: string;
@@ -406,11 +436,15 @@ export async function runPersonaTurn(args: WrapperArgs, deps: RunDeps): Promise<
     throw error;
   }
 
-  // The credential is the ONLY thing read from the environment, and its absence stops the run
-  // before Pi is even constructed: "never calling unauthenticated where a credential is
-  // configured" is the bridge's rule, and it holds one level down too.
-  const apiKey = deps.env[args.apiKeyEnv];
-  if (!apiKey || apiKey.trim() === "") {
+  // By default the credential is the ONLY thing read from the environment, and its absence stops
+  // the run before Pi is even constructed: "never calling unauthenticated where a credential is
+  // configured" is the bridge's rule, and it holds one level down too. `--auth ambient` is the
+  // explicit opt-in that lets Pi's own credential sources (a cloud profile, the provider's
+  // conventional env var) stand in; the driver then still refuses, before any model call, when
+  // Pi finds none. A key from --api-key-env always wins.
+  const envKey = deps.env[args.apiKeyEnv];
+  const apiKey = envKey && envKey.trim() !== "" ? envKey : undefined;
+  if (!apiKey && args.auth !== "ambient") {
     return fail(EXIT_USAGE, `credential env var ${args.apiKeyEnv} is unset or empty — refusing to run an unauthenticated turn`);
   }
 
@@ -472,7 +506,7 @@ export async function runPersonaTurn(args: WrapperArgs, deps: RunDeps): Promise<
       cwd: args.cwd,
       model: args.model,
       prompt: args.prompt,
-      apiKey,
+      ...(apiKey ? { apiKey } : { ambientAuth: true }),
       ...(systemPrompt ? { systemPrompt } : {}),
       ...(appendSystemPrompt ? { appendSystemPrompt } : {}),
       tools: args.tools,
@@ -562,6 +596,10 @@ export async function runPersonaTurn(args: WrapperArgs, deps: RunDeps): Promise<
       })),
       publicKey: appended[0]!.signature.publicKey,
     },
+    // Additive and gated on --auth ambient only: the source NAME (an env var or profile name), never a secret.
+    ...(args.auth === "ambient" && (apiKey || result.auth)
+      ? { auth: { mode: "ambient" as const, ...(apiKey ? { type: "api_key" as const, source: `env:${args.apiKeyEnv}` } : result.auth!) } }
+      : {}),
     // Additive and gated on --reply-schema only: absent the flag, not one key below is emitted,
     // so the envelope stays byte-identical to before this existed.
     ...(args.replySchema && deliberate && groundingConformance

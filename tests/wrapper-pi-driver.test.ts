@@ -94,3 +94,77 @@ describe("createPersonaSession — Pi SDK embedding with pi-kcp as the only exte
     ).rejects.toBeInstanceOf(WrapperUsageError);
   });
 });
+
+// ── #99: requireAuth (the driver half of `--auth ambient`). No model call is made: the check is
+// Pi's own `modelRuntime.checkAuth`, which only looks at env vars and files, never the network.
+const AMBIENT_ENV = ["AWS_PROFILE", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_BEARER_TOKEN_BEDROCK", "AWS_WEB_IDENTITY_TOKEN_FILE", ...ANTHROPIC_ENV_FALLBACKS] as const;
+
+describe("createPersonaSession — requireAuth (ambient credentials)", () => {
+  const saved = new Map<string, string | undefined>();
+  beforeAll(() => {
+    for (const name of AMBIENT_ENV) {
+      saved.set(name, process.env[name]);
+      delete process.env[name];
+    }
+  });
+  afterAll(() => {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+
+  const base = () => ({ cwd: workspace, tools: [] as string[], extension: (pi: Parameters<typeof register>[0]) => register(pi) });
+
+  it("accepts a Bedrock model when AWS_PROFILE is set and reports the source, with no key supplied", async () => {
+    process.env.AWS_PROFILE = "dev";
+    try {
+      const persona = await createPersonaSession({ ...base(), model: "amazon-bedrock/amazon.nova-lite-v1:0", requireAuth: true });
+      try {
+        expect(persona.model).toBe("amazon-bedrock/amazon.nova-lite-v1:0");
+        expect(persona.auth).toEqual({ type: "api_key", source: "AWS_PROFILE" });
+      } finally {
+        persona.dispose();
+      }
+    } finally {
+      delete process.env.AWS_PROFILE;
+    }
+  });
+
+  it("accepts an Anthropic model from Pi's own ANTHROPIC_API_KEY environment source", async () => {
+    process.env.ANTHROPIC_API_KEY = "sk-test-not-real";
+    try {
+      const persona = await createPersonaSession({ ...base(), model: "anthropic/claude-sonnet-4-5", requireAuth: true });
+      try {
+        expect(persona.auth).toEqual({ type: "api_key", source: "ANTHROPIC_API_KEY" });
+      } finally {
+        persona.dispose();
+      }
+    } finally {
+      delete process.env.ANTHROPIC_API_KEY;
+    }
+  });
+
+  it("refuses with a usage error when the provider has no credential anywhere", async () => {
+    await expect(createPersonaSession({ ...base(), model: "amazon-bedrock/amazon.nova-lite-v1:0", requireAuth: true })).rejects.toBeInstanceOf(WrapperUsageError);
+    await expect(createPersonaSession({ ...base(), model: "anthropic/claude-sonnet-4-5", requireAuth: true })).rejects.toThrow(/no credential for provider anthropic/);
+  });
+
+  it("a supplied key satisfies requireAuth without consulting the environment", async () => {
+    const persona = await createPersonaSession({ ...base(), model: "anthropic/claude-sonnet-4-5", apiKey: "sk-test-not-real", requireAuth: true });
+    try {
+      expect(persona.auth).toBeUndefined();
+    } finally {
+      persona.dispose();
+    }
+  });
+
+  it("does not change the no-requireAuth smoke mode: still builds with no credential at all", async () => {
+    const persona = await createPersonaSession({ ...base(), model: "anthropic/claude-sonnet-4-5" });
+    try {
+      expect(persona.auth).toBeUndefined();
+    } finally {
+      persona.dispose();
+    }
+  });
+});

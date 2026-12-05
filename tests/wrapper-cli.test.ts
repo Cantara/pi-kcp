@@ -108,6 +108,7 @@ function baseArgs(overrides: Partial<WrapperArgs> = {}): WrapperArgs {
     signingKeyPath: keyPath,
     ledgerPath: join(root, `ledger-${Math.random().toString(36).slice(2)}.jsonl`),
     apiKeyEnv: DEFAULT_API_KEY_ENV,
+    auth: "key",
     tools: [],
     timeoutMs: DEFAULT_TIMEOUT_MS,
     groundingDocIds: [],
@@ -713,5 +714,114 @@ describe("the wrapper as a process (bun on the TypeScript source)", () => {
     expect(result.status).toBe(EXIT_USAGE);
     expect(result.stdout).toBe("");
     expect(result.stderr).toContain(DEFAULT_API_KEY_ENV);
+  });
+
+  it("--auth ambient with no credential anywhere exits 2 from the real Pi driver, before any model call", () => {
+    const ledger = join(root, "never-ambient.jsonl");
+    const result = spawnSync(
+      "bun",
+      [cli, "--prompt", "x", "--cwd", workspace, "--model", "anthropic/claude-sonnet-4-5", "--signing-key", keyPath, "--ledger", ledger, "--auth", "ambient"],
+      // A bridge-shaped env: no provider variables at all, so Pi's own sources are empty too.
+      { encoding: "utf8", env: { PATH: process.env.PATH! } },
+    );
+    expect(result.status).toBe(EXIT_USAGE);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toMatch(/no credential for provider anthropic/);
+    expect(() => readFileSync(ledger)).toThrow();
+  });
+});
+
+// ── #99: --auth ambient. The default stays strict (a credential env var is required, exit 2 before
+// Pi is built); `--auth ambient` lets Pi's own credential sources (cloud profiles, provider env
+// vars) stand in for the key, and the verdict says which one ran.
+describe("parseWrapperArgs — --auth", () => {
+  it("defaults to key, accepts ambient, and fails closed on anything else", () => {
+    expect(parseWrapperArgs(LEGACY_ARGV).auth).toBe("key");
+    expect(parseWrapperArgs([...LEGACY_ARGV, "--auth", "key"]).auth).toBe("key");
+    expect(parseWrapperArgs([...LEGACY_ARGV, "--auth", "ambient"]).auth).toBe("ambient");
+    expect(() => parseWrapperArgs([...LEGACY_ARGV, "--auth", "none"])).toThrow(/--auth must be one of key\|ambient/);
+    expect(() => parseWrapperArgs([...LEGACY_ARGV, "--auth", "ambient", "--auth", "key"])).toThrow(/given twice/);
+    expect(() => parseWrapperArgs([...LEGACY_ARGV, "--auth"])).toThrow(/requires a value/);
+  });
+});
+
+describe("runPersonaTurn — --auth key (the default) is unchanged", () => {
+  it("never tells the driver to look for ambient credentials and emits no auth key", async () => {
+    const seen: DriverInput[] = [];
+    const outcome = await runPersonaTurn(baseArgs(), { driver: fakeDriver(fireAnswerTurn, OK_RESULT, seen), env: ENV_WITH_KEY });
+    expect(outcome.exitCode).toBe(EXIT_GOVERNED);
+    expect(seen[0]!.apiKey).toBe(ENV_WITH_KEY[DEFAULT_API_KEY_ENV]);
+    expect(seen[0]!.ambientAuth).toBeFalsy();
+    expect("auth" in JSON.parse(outcome.stdout)).toBe(false);
+  });
+
+  it("still exits 2 and never invokes the driver without a key, even if the driver could find one itself", async () => {
+    const seen: DriverInput[] = [];
+    const outcome = await runPersonaTurn(baseArgs(), {
+      driver: fakeDriver(fireAnswerTurn, { ...OK_RESULT, auth: { type: "api_key", source: "AWS_PROFILE" } }, seen),
+      env: { AWS_PROFILE: "dev" },
+    });
+    expect(outcome.exitCode).toBe(EXIT_USAGE);
+    expect(outcome.stdout).toBe("");
+    expect(seen).toEqual([]);
+  });
+});
+
+describe("runPersonaTurn — --auth ambient", () => {
+  const AMBIENT_RESULT: DriverResult = { ...OK_RESULT, model: "amazon-bedrock/amazon.nova-lite-v1:0", auth: { type: "api_key", source: "AWS_PROFILE" } };
+
+  it("runs with no credential env var, asks the driver to check ambient auth, and records which source ran", async () => {
+    const seen: DriverInput[] = [];
+    const args = baseArgs({ auth: "ambient", model: "amazon-bedrock/amazon.nova-lite-v1:0" });
+    const outcome = await runPersonaTurn(args, { driver: fakeDriver(fireAnswerTurn, AMBIENT_RESULT, seen), env: {} });
+    expect(outcome.stderr).toBe("");
+    expect(outcome.exitCode).toBe(EXIT_GOVERNED);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.apiKey).toBeUndefined();
+    expect(seen[0]!.ambientAuth).toBe(true);
+    const response = JSON.parse(outcome.stdout) as PersonaTurnResponse;
+    expect(response.auth).toEqual({ mode: "ambient", type: "api_key", source: "AWS_PROFILE" });
+    expect(response.governed).toBe(true);
+  });
+
+  it("treats a blank credential env var as absent", async () => {
+    const seen: DriverInput[] = [];
+    const outcome = await runPersonaTurn(baseArgs({ auth: "ambient" }), {
+      driver: fakeDriver(fireAnswerTurn, AMBIENT_RESULT, seen),
+      env: { [DEFAULT_API_KEY_ENV]: "   " },
+    });
+    expect(outcome.exitCode).toBe(EXIT_GOVERNED);
+    expect(seen[0]!.apiKey).toBeUndefined();
+    expect(seen[0]!.ambientAuth).toBe(true);
+  });
+
+  it("still prefers an explicit key and says so, without asking the driver to look further", async () => {
+    const seen: DriverInput[] = [];
+    const outcome = await runPersonaTurn(baseArgs({ auth: "ambient" }), {
+      driver: fakeDriver(fireAnswerTurn, OK_RESULT, seen),
+      env: ENV_WITH_KEY,
+    });
+    expect(outcome.exitCode).toBe(EXIT_GOVERNED);
+    expect(seen[0]!.apiKey).toBe(ENV_WITH_KEY[DEFAULT_API_KEY_ENV]);
+    expect(seen[0]!.ambientAuth).toBeFalsy();
+    expect((JSON.parse(outcome.stdout) as PersonaTurnResponse).auth).toEqual({ mode: "ambient", type: "api_key", source: `env:${DEFAULT_API_KEY_ENV}` });
+  });
+
+  it("exits 2 with an empty stdout and no ledger when Pi finds no credential, naming the provider's own route", async () => {
+    const args = baseArgs({ auth: "ambient" });
+    const driver: PersonaTurnDriver = async () => {
+      throw new WrapperUsageError("no credential for provider anthropic from --api-key-env or Pi's own environment sources — refusing to run an unauthenticated turn");
+    };
+    const outcome = await runPersonaTurn(args, { driver, env: {} });
+    expect(outcome.exitCode).toBe(EXIT_USAGE);
+    expect(outcome.stdout).toBe("");
+    expect(outcome.stderr).toMatch(/no credential for provider anthropic/);
+    expect(() => readFileSync(args.ledgerPath)).toThrow();
+  });
+
+  it("does not echo a credential anywhere in the verdict", async () => {
+    const outcome = await runPersonaTurn(baseArgs({ auth: "ambient" }), { driver: fakeDriver(fireAnswerTurn, OK_RESULT), env: ENV_WITH_KEY });
+    expect(outcome.stdout).not.toContain(ENV_WITH_KEY[DEFAULT_API_KEY_ENV]);
+    expect(outcome.stderr).not.toContain(ENV_WITH_KEY[DEFAULT_API_KEY_ENV]);
   });
 });

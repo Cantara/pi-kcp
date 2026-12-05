@@ -51,7 +51,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentSession, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-import { type DriverInput, type DriverResult, type DriverStopReason, WrapperUsageError } from "./wrapper-cli.js";
+import { type AuthUsed, type DriverInput, type DriverResult, type DriverStopReason, WrapperUsageError } from "./wrapper-cli.js";
 
 async function loadPiSdk() {
   try {
@@ -68,6 +68,12 @@ export interface PersonaSessionInput {
   model: string;
   /** Omit to build a session with no credential (nothing can be prompted; useful for smoke tests). */
   apiKey?: string;
+  /**
+   * Ambient-credential mode (`--auth ambient`): with no `apiKey`, ask Pi whether it has a credential
+   * for the model's provider (env var, cloud profile, ...) and refuse with a usage error if not.
+   * The check only reads env vars and files; it never touches the network and cannot validate them.
+   */
+  requireAuth?: boolean;
   systemPrompt?: string;
   appendSystemPrompt?: string;
   tools: readonly string[];
@@ -78,6 +84,8 @@ export interface PersonaSession {
   session: AgentSession;
   /** `provider/id` of the resolved model. */
   model: string;
+  /** Which credential Pi resolved when `requireAuth` was set and no key was supplied; otherwise absent. */
+  auth?: AuthUsed;
   /** Names of the slash commands the loaded extensions registered — `kcp` must be among them. */
   commands: string[];
   /** Dispose the session and remove the throwaway agent dir. Idempotent. */
@@ -113,6 +121,19 @@ export async function createPersonaSession(input: PersonaSessionInput): Promise<
       throw new WrapperUsageError(`--model ${JSON.stringify(input.model)} did not resolve: ${resolved.error ?? "unknown model"}`);
     }
     if (input.apiKey) await modelRuntime.setRuntimeApiKey(resolved.model.provider, input.apiKey);
+    let auth: AuthUsed | undefined;
+    if (input.requireAuth && !input.apiKey) {
+      // The agent dir is a throwaway, so only environment-based sources can answer here (a cloud
+      // profile, the provider's conventional env var); a stored login in the real ~/.pi is
+      // deliberately out of reach. Pi's own prompt() applies the same gate, later and less clearly.
+      const check = await modelRuntime.checkAuth(resolved.model.provider);
+      if (!check) {
+        throw new WrapperUsageError(
+          `no credential for provider ${resolved.model.provider} from --api-key-env or Pi's own environment sources — refusing to run an unauthenticated turn`,
+        );
+      }
+      auth = { type: check.type, ...(check.source ? { source: check.source } : {}) };
+    }
 
     const settingsManager = pi.SettingsManager.inMemory({ compaction: { enabled: false } });
     const loader = new pi.DefaultResourceLoader({
@@ -147,6 +168,7 @@ export async function createPersonaSession(input: PersonaSessionInput): Promise<
     return {
       session,
       model: `${resolved.model.provider}/${resolved.model.id}`,
+      ...(auth ? { auth } : {}),
       commands,
       dispose: () => cleanup(session),
     };
@@ -163,7 +185,7 @@ export async function createPersonaSession(input: PersonaSessionInput): Promise<
  * failures, `text` parts are the reply).
  */
 export const runPiPersonaTurn = async (input: DriverInput): Promise<DriverResult> => {
-  const persona = await createPersonaSession(input);
+  const persona = await createPersonaSession({ ...input, requireAuth: input.ambientAuth === true });
   const { session } = persona;
   const timer = setTimeout(() => {
     void session.abort();
@@ -172,7 +194,7 @@ export const runPiPersonaTurn = async (input: DriverInput): Promise<DriverResult
     await session.prompt(input.prompt);
     const last = session.state.messages.at(-1);
     if (!last || last.role !== "assistant") {
-      return { reply: "", stopReason: "none", errorMessage: "no assistant message after the turn", model: persona.model };
+      return { reply: "", stopReason: "none", errorMessage: "no assistant message after the turn", model: persona.model, ...(persona.auth ? { auth: persona.auth } : {}) };
     }
     const stopReason = last.stopReason as DriverStopReason;
     const reply = last.content
@@ -184,6 +206,7 @@ export const runPiPersonaTurn = async (input: DriverInput): Promise<DriverResult
       stopReason,
       ...(last.errorMessage ? { errorMessage: last.errorMessage } : {}),
       model: persona.model,
+      ...(persona.auth ? { auth: persona.auth } : {}),
     };
   } finally {
     clearTimeout(timer);
