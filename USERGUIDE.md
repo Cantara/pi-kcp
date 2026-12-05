@@ -181,6 +181,43 @@ target "/etc/passwd" is outside the skill's authorized paths [src/deploy, script
 > should only ever act within a declared skill, set `requireActiveSkill: true` to
 > fail-close no-skill calls too (see Configuration).
 
+## Models and providers
+
+pi-kcp never talks to a model. Pi owns the model call; pi-kcp only sees Pi's lifecycle events. Three labels are used below: **Designed** (read from the code), **Tested** (repo tests, no model, no key in CI) and **Verified live** (a person ran it against a real provider; the version and date are given).
+
+### Independent of the model
+
+- **Designed, Tested.** The allow/block decision at `tool_call` is deterministic: the same tool name, input, active skill and `knowledge.yaml` give the same verdict, and a deny is final. The stage record, the governed or not governed verdict, the approved-versus-executed digest check and the signed ledger are computed from Pi events and contain no model output.
+- Skill admission is decided by `kcp-agent plan --trace`, a CLI. The model writes no planner output.
+- The ledger record does not name the model. Only the wrapper's stdout envelope does.
+- Wrapper exit codes 0, 1, 2 and 4 do not depend on the model. Exit 3 does (the model turn failed, or under `--reply-schema` its reply was refused).
+
+### Depends on the model or on Pi
+
+- **Whether a skill is in force.** A skill becomes active only when the model calls Pi's `read` tool on a file named `SKILL.md`, or the user types `/skill:<name>`. A model that never reads it, or reads it through `bash`, has no active skill. By default its calls then pass conformance and the turn still reads governed; set `requireActiveSkill: true` to refuse them.
+- **What the gate can see.** Targets come from the `path`, `file_path`, `filePath` and `url` input keys and from sniffing `bash` commands, which is heuristic.
+- **Tool calls at all.** pi-kcp sees a call only if Pi dispatches `tool_call`. A model that makes no tool calls yields a turn with no tool stages, which reads governed because nothing acted. A weak model is therefore not reliably reported as held or not governed.
+- **Answer quality, context size, truncation.** Not judged. `synthesize` and `ground` record a message count only, and the wrapper exits 0 on `stopReason: "length"`.
+- **`--reply-schema`.** The JSON parse includes a repair for a quirk observed on one Sonnet model; other models may be refused (exit 3) more often.
+
+### Credentials
+
+- **Inside Pi:** Pi's own model selection and authentication. pi-kcp adds and checks nothing.
+- **The wrapper (`persona-turn`):** static API key only. It refuses to run when the `--api-key-env` variable is unset or empty (exit 2), and it resolves `--model` against Pi's built-in catalogue with an empty `models.json`. Ambient cloud credentials (for example Bedrock or Vertex), OAuth or subscription logins and keyless local endpoints are **not supported by the wrapper today** (see issue #99).
+
+### What has been run
+
+| Path | Mode | Model | Status |
+|---|---|---|---|
+| Repo tests, real Pi SDK | tool, full | scripted faux provider, no network | Tested |
+| Wrapper | tool, no tools granted | `anthropic/claude-sonnet-4-5` | Verified live once, 2026-09-27, commits first released in v0.11.0, Pi 0.80.6 |
+| Interactive Pi session | full, real tool use | "Claude Sonnet 5" (release note; model id not recorded) | Verified live once, 2026-09-28, same era |
+| Demo 16 (`pi --mode rpc`) | tool | `gpt-4o-mini` or `claude-haiku-4-5-20251001`, whichever key is set | One captured run; provider and date not recorded |
+| Wrapper in full mode; `--reply-schema` with a real model | | | Not run |
+| Any other provider, cloud ambient auth, local model | | | Expected to work inside Pi; not verified |
+
+No live run is recorded against the current release (0.17.0) or Pi 1.8.0, and CI holds no model key. The wrapper's own verification table is in the README.
+
 ## Configuration
 
 ### `.pi/kcp.json` (optional)
@@ -385,8 +422,8 @@ lifecycle events, each recording a decision against the turn's correlation id. W
 | load | `context` | the assembled context |
 | approve | `tool_call` | the conformance verdict — `blocked` carries the reason |
 | act | `tool_result` | what the tool actually did, including errors |
-| synthesize | `agent_end` | that the provider produced output |
-| ground | `agent_end` | the output available to check |
+| synthesize | `agent_end` | that the turn ended (records the message count; the output is not judged) |
+| ground | `agent_end` | the message count (nothing is checked against the output) |
 | assess | `turn_end` | the turn's tool results |
 
 `approve` and `act` are **conditional**: a turn that answered without using a tool never
@@ -422,8 +459,10 @@ Two deliberate non-refusals:
 - **A skill with no declared unit is admitted**, and recorded as ungoverned. Ordinary editor
   skills keep working; the record just never claims they were checked.
 - **A missing trace means "not gated", not "gate broken".** If kcp-agent is absent or
-  predates `--trace`, the stage records `gated: false` and the turn proceeds. An absent tool
-  must not turn every turn into a governance failure.
+  predates `--trace`, the stage records `gated: false` and the turn proceeds, so an absent
+  tool does not stop the agent. In `tool` and `off` mode that is all that happens. In `full`
+  mode the turn promised a plan gate it did not get, so it is recorded as not governed
+  (`planNotGated`, `src/runtime.ts`).
 
 Output that is not a trace is a different case. If kcp-agent is present and answers
 `plan --trace --json` with something that cannot be read as a trace (not a JSON object, no

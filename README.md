@@ -113,10 +113,10 @@ The health command reports configuration state, kcp-memory availability, and kcp
 /usr/bin/node /abs/pi-kcp/dist/src/wrapper-cli.js \
   --prompt "<the persona's question>" \
   --cwd /abs/persona-workspace \          # must contain .pi/kcp.json with enabled:true, governance ≠ off
-  --model anthropic/claude-sonnet-4-5 \   # provider/id[:thinking]; Pi's built-in catalogue
+  --model anthropic/claude-sonnet-4-5 \   # provider/id[:thinking]; Pi's built-in catalogue only (models.json entries do not resolve)
   --signing-key /abs/persona-a.pem \      # PKCS8 ed25519 private key; entries embed the SPKI public key
   --ledger /abs/ledgers/persona-a.jsonl \ # append-only; verify with verifyLedgerFile()
-  [--api-key-env PERSONA_A_KEY]           # default ANTHROPIC_API_KEY — the ONLY env var read
+  [--api-key-env PERSONA_A_KEY]           # default ANTHROPIC_API_KEY; must be set and non-empty (exit 2 otherwise): static API key only
   [--persona <text>|--persona-file <abs>] # replaces Pi's system prompt
   [--grounding <text>|--grounding-file <abs>]  # appended to the system prompt
   [--tools read,grep] [--key-id persona-a] [--timeout-ms 50000]
@@ -124,6 +124,8 @@ The health command reports configuration state, kcp-memory availability, and kcp
     [--grounding-doc-ids release-policy,bug-tracker]  # bare ids the grounding text carries as [doc:<id>]
     [--citation-required]]                          # empty cited_docs is refused too
 ```
+
+What is model-independent, what depends on the model or Pi, which credentials the wrapper accepts, and what has actually been run: see [Models and providers](USERGUIDE.md#models-and-providers).
 
 Bridge config sketch (every `{param}` follows a literal flag, one argv element each; the credential is delivered via `token_env`, never argv):
 
@@ -149,12 +151,23 @@ Success stdout (one line): `{reply, replyDigest, governed:true, model, stopReaso
 - **Citations.** `--grounding-doc-ids a,b` declares the bare ids the grounding text carries; a citation must be exactly `doc:<id>` (the gateway's `policy.grounding[].id` → `doc:` convention; passing `doc:a` here is a usage error). Any cited id not in the set is a fabricated citation → exit 3, naming it. `--citation-required` (the charter's `citation_required`) also refuses an empty `cited_docs`. With no doc ids declared, citations are `N/A` and not checked — exactly the gateway's `hasGrounding=false` path — so `--citation-required` without a non-empty `--grounding-doc-ids` is a usage error (every reply would be refused), as are `--grounding-doc-ids`/`--citation-required` without `--reply-schema`: a bridge config author who wrote them believes conformance is on, and silently ignoring them would be the hidden gap this closes. `--citation-required` is a bare flag — fixed in the bridge argv template, never a substituted `{param}`, so it stays inside the template rules.
 - **Ordering.** The reply contract is checked last: an ungoverned turn is exit 1 and a ledger failure exit 4 even when the reply is perfect; a refused reply's turn is still signed onto the ledger, as the gateway signs an `outcome:"refuse"` receipt.
 
-Isolation: in-memory auth/settings/session, an empty throwaway agent dir (no global extensions, skills, prompts or themes), `noExtensions` (pi-kcp is the only extension; project `.pi/skills` still load), no tools unless `--tools`, compaction off, the model turn aborted at `--timeout-ms` (default 50 s, under the bridge's fixed 60 s SIGKILL) so the ledger still flushes. The bridge's `expected_sha256` pin covers `exec.command` only (`/usr/bin/node` here), not the script — pinning the wrapper itself would need it packaged as a single executable, which this does not do yet.
+Isolation: auth and model files live in an empty, throwaway per-session agent dir (never `~/.pi/agent/`; file-backed since Pi 0.81, not in-memory), in-memory settings/session (no global extensions, skills, prompts or themes), `noExtensions` (pi-kcp is the only extension; project `.pi/skills` still load), no tools unless `--tools`, compaction off, the model turn aborted at `--timeout-ms` (default 50 s, under the bridge's fixed 60 s SIGKILL) so the ledger still flushes. The bridge's `expected_sha256` pin covers `exec.command` only (`/usr/bin/node` here), not the script — pinning the wrapper itself would need it packaged as a single executable, which this does not do yet.
 
-**Verification status.** The automated tests (`tests/wrapper-cli.test.ts`, `tests/wrapper-pi-driver.test.ts`) run the real `register()`, `GovernedLoop`, `HarnessConformanceChecker` and signed-ledger hook against a fake Pi, and build the real Pi SDK session with pi-kcp loaded — but they never call a model (no key in CI). Two hand runs of the built artifact under `/usr/bin/node` in an `env -i` shell close that gap:
+**Verification status** (stamped; a row is only as current as its versions). Current: pi-kcp 0.17.0, built and tested against Pi 1.8.0.
 
-- **Placeholder key**: Pi built the session, the provider answered 401, the governed turn record was signed to the ledger and verified offline, exit 3.
-- **Real key, 2026-09-27**: a genuine exit **0**. `governed:true`, `stopReason:"stop"`, a real assistant reply from `anthropic/claude-sonnet-4-5`, `replyDigest` independently re-derived from the raw reply text (`digest()` from `evidence.ts` — `sha256(JSON.stringify(reply))`, not a raw hash — and confirmed byte-for-byte) and one ledger line that `verifyLedgerFile()` reports `valid: true` against the run's own embedded public key. **The success path is now observed, not just designed.**
+| Check | Mode | Result | pi-kcp | Pi SDK | Model | Date | How |
+|---|---|---|---|---|---|---|---|
+| Wrapper and driver tests: real `register()`, `GovernedLoop`, `HarnessConformanceChecker`, signed-ledger hook, real SDK session build | tool, full | pass in CI | 0.17.0 | 1.8.0 | none (fake Pi, no key) | each CI run | automated (fake Pi) |
+| Placeholder key: provider answers 401, governed record signed and verified offline, exit 3 | tool | observed once | commits 9e88359/3f42fb6 (first released in v0.11.0) | 0.80.6 | not recorded | 2026-09-27 | manual |
+| Real key: exit 0, `governed:true`, `stopReason:"stop"`, `replyDigest` re-derived, `verifyLedgerFile()` `valid: true` | tool, no tools granted | observed once | commits 9e88359/3f42fb6 (first released in v0.11.0) | 0.80.6 | `anthropic/claude-sonnet-4-5` | 2026-09-27 | manual |
+| Any wrapper run on the current release or Pi 1.8.0 | any | not run | | | | | not run |
+| Wrapper in `governance:"full"` under real Pi | full | not run; from the code a real-Pi turn reads as not governed for `synthesize`/`ground` (RELEASE.md, 0.17), and exit 1 with no planner | | | | | not run |
+| `--reply-schema` with a real model | tool | not run (20 fake-Pi tests only) | | | | | automated (fake Pi) / not run |
+| Real Pi to real `GovernedLoop` to ledger, end to end | | no automated test | | | | | not run |
+
+Since the two manual runs, the driver was rewritten for Pi 0.81 (`ModelRuntime`, file-backed auth in a throwaway dir), the Pi floor moved from 0.80.6 to 0.87.0, and `register()` started merging the user-level `~/.pi/kcp.json`. The September results are therefore history, not a statement about this release. The interactive full-mode run recorded in RELEASE.md (all seven stages, real tool use) was an interactive Pi session, not the wrapper; its model id was not recorded.
+
+The automated tests (`tests/wrapper-cli.test.ts`, `tests/wrapper-pi-driver.test.ts`) never call a model (no key in CI). One caveat: the fake Pi in `tests/wrapper-cli.test.ts` fires `agent_end` before `turn_end`, the opposite of real Pi, and uses a `"full"` workspace with a planner stub.
 
 To reproduce (needs a real provider key exported as `$KEY`):
 
@@ -170,11 +183,11 @@ env -i PERSONA_KEY="$KEY" /usr/bin/node "$PWD/dist/src/wrapper-cli.js" \
 bun -e 'import {verifyLedgerFile} from "./src/signed-ledger.ts"; console.log(await verifyLedgerFile("/tmp/persona-ledger.jsonl"))'
 ```
 
-Still open: `governance:"full"` mode is untested under real Pi (only `"tool"` mode has a real-key run); no automated test covers the real-Pi → real-`GovernedLoop` → ledger link end-to-end, only these manual runs prove it.
+Still open: see the table above. `"tool"` mode has the only real-key wrapper run, and no automated test covers the real-Pi to real-`GovernedLoop` to ledger link.
 
-`--reply-schema` verification status (2026-09-27): **fake-Pi tests only, no real-key run yet.** 20 tests in `tests/wrapper-cli.test.ts` cover the prompt parity against the extracted gateway fixture, a valid reply passing through as flat fields, prose-wrapped and raw-LF replies parsing, non-JSON/truncated/mistyped replies refused with exit 3 and the turn still on the ledger, a fabricated citation refused, `--citation-required` refusing an empty list, synthesis `coverage` sanitization, exit-code precedence, and a regression test that the default path emits exactly the legacy nine keys in the legacy order with no scaffold in the prompt. The built artifact was run under `/usr/bin/node` in an `env -i` shell for the new usage paths (exit 2, before any credential is read). Not yet observed: a real model answering the deliberate scaffold through this wrapper — that is the P2b "M" arm #390 §5 describes, and it has not been run.
+`--reply-schema` verification status (as of 0.17.0; the tests were written 2026-09-27): **fake-Pi tests only, no real-key run yet.** 20 tests in `tests/wrapper-cli.test.ts` cover the prompt parity against the extracted gateway fixture, a valid reply passing through as flat fields, prose-wrapped and raw-LF replies parsing, non-JSON/truncated/mistyped replies refused with exit 3 and the turn still on the ledger, a fabricated citation refused, `--citation-required` refusing an empty list, synthesis `coverage` sanitization, exit-code precedence, and a regression test that the default path emits exactly the legacy nine keys in the legacy order with no scaffold in the prompt. The built artifact was run under `/usr/bin/node` in an `env -i` shell for the new usage paths (exit 2, before any credential is read). Not yet observed: a real model answering the deliberate scaffold through this wrapper — that is the P2b "M" arm #390 §5 describes, and it has not been run.
 
-`env -i` matters: it reproduces the bridge's stripped child environment (no `PATH`, no `HOME`). Note that Pi's in-memory auth still falls back to `ANTHROPIC_OAUTH_TOKEN`/`ANTHROPIC_API_KEY` from the process env when no override is injected; under the bridge those are absent, and the wrapper always injects the `--api-key-env` value as a runtime override, which outranks the fallback.
+`env -i` reproduces the bridge's stripped child environment (no `PATH`, no `HOME`), but it no longer isolates everything: `register()` merges the user-level `~/.pi/kcp.json` (since 0.15) and resolves home through `process.env.HOME || homedir()`, so a user-level `governance` setting can still apply to the wrapper run (the wrapper's own pre-check reads only the workspace file). The wrapper always injects the `--api-key-env` value as a runtime key override for the model's provider, and that outranks Pi's own env fallback (for example `ANTHROPIC_OAUTH_TOKEN`/`ANTHROPIC_API_KEY`); other providers' conventional variables are read by Pi in-process when present. Under the bridge the child env is only `{[token_env]: value}`.
 
 ## MCP configuration
 
