@@ -216,7 +216,7 @@ pi-kcp never talks to a model. Pi owns the model call; pi-kcp only sees Pi's lif
 | Wrapper in full mode; `--reply-schema` with a real model | | | Not run |
 | Any other provider, cloud ambient auth, local model | | | Expected to work inside Pi; not verified |
 
-No live run is recorded against the current release (0.17.0) or Pi 1.8.0, and CI holds no model key. The wrapper's own verification table is in the README.
+No live run is recorded against the current release (0.18.0) or Pi 1.8.0, and CI holds no model key. The wrapper's own verification table is in the README.
 
 ## Configuration
 
