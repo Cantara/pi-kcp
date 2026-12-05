@@ -1,5 +1,27 @@
 # Release notes
 
+## 0.18.0 — the wrapper can authenticate through Pi's own credential sources, and the docs say what has actually been run — 2026-12-05
+
+**Upgrade notes**
+
+None. The default is unchanged: `persona-turn` still requires the `--api-key-env` variable and still exits 2 before Pi is built when it is unset. Nothing changes for an existing bridge config.
+
+**New**
+
+- **`persona-turn --auth key|ambient`** (#99, #103). With `--auth ambient`, a turn whose `--api-key-env` variable is unset or blank asks Pi (`modelRuntime.checkAuth`) whether it has a credential for the model's provider from its own environment sources: an AWS profile or access keys for `amazon-bedrock/...`, the provider's conventional variable (for example `ANTHROPIC_API_KEY`) for the others. If it has none, the wrapper exits 2 before any model call, with an empty stdout and no ledger line. A key from `--api-key-env` always wins. Under `--auth ambient` the stdout envelope gains `auth: {mode, type, source}`, naming the route (an env var or profile name, never a secret); without the flag the envelope is byte-identical to before. `createPersonaSession` gains `requireAuth` and returns `auth`.
+- **README and USERGUIDE: "Models and providers"** (#101, #102): what is independent of the model, what depends on the model or Pi, which credentials the wrapper accepts, and what has been run, labelled Designed, Tested or Verified live.
+
+**Fixed (documentation)**
+
+- **The wrapper verification status is a dated table** (#100, #102). The 2026-09-27 runs are marked as history (before the driver rewrite for Pi 0.81, the Pi floor change to 0.87 and the user-level `~/.pi/kcp.json` merge). Wrong statements were corrected: "in-memory auth" (it is file-backed in a throwaway dir), "the ONLY env var read", the missing note that the key is mandatory and `models.json` entries do not resolve, the `env -i` note, what `synthesize` and `ground` record (a message count), and that a missing trace in `full` mode is not governed.
+
+**Not covered**
+
+- **Keyless local models** (Ollama, llama.cpp) still cannot resolve: the throwaway `models.json` is empty (#104).
+- **Stored logins** (OAuth, subscriptions) are out of reach on purpose; the agent dir is a throwaway.
+- **The bridge** passes the child only the token variable, so ambient sources are not visible under the bridge until it passes them.
+- **No live run.** `--auth ambient` was tested through Pi's real credential check (Bedrock by `AWS_PROFILE`, Anthropic by `ANTHROPIC_API_KEY`, no credential) and through the real CLI's exit 2, never against a provider. `checkAuth` sees only that a variable or file exists; bad credentials still surface as exit 3. No wrapper run is recorded on 0.18.0 or Pi 1.8.0; the README table lists what a human with a key would run.
+
 ## 0.17.0 — a gate failure holds for the whole prompt, unreadable planner output no longer admits skills, and healthy prompts are no longer called ungoverned — 2026-12-03
 
 **Upgrade notes (behaviour changes)**
